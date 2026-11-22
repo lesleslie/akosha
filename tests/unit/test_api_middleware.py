@@ -281,58 +281,51 @@ class TestRole:
 class TestRequireRole:
     """Tests for require_role dependency factory."""
 
-    @pytest.mark.asyncio
-    async def test_returns_dependency_function(self):
-        dep = await require_role(Role.ADMIN)
+    def test_returns_dependency_function(self):
+        dep = require_role(Role.ADMIN)
         assert callable(dep)
 
-    @pytest.mark.asyncio
-    async def test_admin_role_granted(self):
-        dep = await require_role(Role.ADMIN)
+    def test_admin_role_granted(self):
+        dep = require_role(Role.ADMIN)
         claims = {"sub": "admin-user", "roles": ["admin"]}
         result = dep(claims=claims)
         assert result["sub"] == "admin-user"
 
-    @pytest.mark.asyncio
-    async def test_operator_role_granted(self):
-        dep = await require_role(Role.OPERATOR)
+    def test_operator_role_granted(self):
+        dep = require_role(Role.OPERATOR)
         claims = {"sub": "ops-user", "roles": ["operator"]}
         result = dep(claims=claims)
         assert result["sub"] == "ops-user"
 
-    @pytest.mark.asyncio
-    async def test_viewer_role_denied_admin_access(self):
+    def test_viewer_role_denied_admin_access(self):
         from fastapi import HTTPException
 
-        dep = await require_role(Role.ADMIN)
+        dep = require_role(Role.ADMIN)
         claims = {"sub": "viewer-user", "roles": ["viewer"]}
         with pytest.raises(HTTPException) as exc_info:
             dep(claims=claims)
         assert exc_info.value.status_code == 403
         assert "admin" in exc_info.value.detail.lower()
 
-    @pytest.mark.asyncio
-    async def test_empty_roles_denied(self):
+    def test_empty_roles_denied(self):
         from fastapi import HTTPException
 
-        dep = await require_role(Role.ADMIN)
+        dep = require_role(Role.ADMIN)
         claims = {"sub": "no-role-user", "roles": []}
         with pytest.raises(HTTPException) as exc_info:
             dep(claims=claims)
         assert exc_info.value.status_code == 403
 
-    @pytest.mark.asyncio
-    async def test_multiple_roles_one_matches(self):
-        dep = await require_role(Role.OPERATOR)
+    def test_multiple_roles_one_matches(self):
+        dep = require_role(Role.OPERATOR)
         claims = {"sub": "multi-user", "roles": ["viewer", "operator"]}
         result = dep(claims=claims)
         assert result["sub"] == "multi-user"
 
-    @pytest.mark.asyncio
-    async def test_missing_roles_key_denied(self):
+    def test_missing_roles_key_denied(self):
         from fastapi import HTTPException
 
-        dep = await require_role(Role.ADMIN)
+        dep = require_role(Role.ADMIN)
         claims = {"sub": "no-roles-key"}
         with pytest.raises(HTTPException) as exc_info:
             dep(claims=claims)
@@ -475,23 +468,20 @@ class TestRBACMiddleware:
 class TestRequirePermission:
     """Tests for require_permission dependency factory."""
 
-    @pytest.mark.asyncio
-    async def test_returns_callable(self):
-        dep = await require_permission("ingest:upload")
+    def test_returns_callable(self):
+        dep = require_permission("ingest:upload")
         assert callable(dep)
 
-    @pytest.mark.asyncio
-    async def test_permission_granted_for_admin(self):
-        dep = await require_permission("ingest:upload")
+    def test_permission_granted_for_admin(self):
+        dep = require_permission("ingest:upload")
         claims = {"sub": "admin", "roles": ["admin"]}
         result = dep(claims=claims)
         assert result["sub"] == "admin"
 
-    @pytest.mark.asyncio
-    async def test_permission_denied_for_viewer(self):
+    def test_permission_denied_for_viewer(self):
         from fastapi import HTTPException
 
-        dep = await require_permission("admin:settings")
+        dep = require_permission("admin:settings")
         claims = {"sub": "viewer", "roles": ["viewer"]}
         with pytest.raises(HTTPException):
             dep(claims=claims)
@@ -505,20 +495,17 @@ class TestRequirePermission:
 class TestPrebuiltDependencies:
     """Tests for prebuilt role/permission dependencies."""
 
-    @pytest.mark.asyncio
-    async def test_require_admin_is_callable(self):
-        dep = await require_admin
+    def test_require_admin_is_callable(self):
+        dep = require_admin
         assert callable(dep)
 
-    @pytest.mark.asyncio
-    async def test_require_operator_is_callable(self):
-        dep = await require_operator
+    def test_require_operator_is_callable(self):
+        dep = require_operator
         assert callable(dep)
 
-    @pytest.mark.asyncio
-    async def test_require_viewer_is_callable(self):
+    def test_require_viewer_is_callable(self):
         if _has_viewer:
-            dep = await _require_viewer
+            dep = _require_viewer
             assert callable(dep)
         else:
             pytest.skip("require_viewer not exported")

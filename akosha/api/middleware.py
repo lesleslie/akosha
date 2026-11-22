@@ -160,7 +160,7 @@ class Role:
     VIEWER = "viewer"
 
 
-async def require_role(required_role: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+def require_role(required_role: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Dependency that requires specific role.
 
     Use with FastAPI Depends:
@@ -168,9 +168,15 @@ async def require_role(required_role: str) -> Callable[[dict[str, Any]], dict[st
         @app.post("/admin/settings")
         async def admin_settings(
             claims: dict = Depends(verify_token),
-            _ = Depends(await require_role(Role.ADMIN))
+            _ = Depends(require_role(Role.ADMIN))
         ):
             ...
+
+    This is a plain factory, not a coroutine: it awaits nothing, so
+    declaring it ``async`` only produced an un-awaited coroutine object
+    at the module-level call sites below.
+
+    # req: REQ-GREENBASE-003
     """
 
     def dependency(claims: dict[str, Any] = Depends(verify_token)) -> dict[str, Any]:  # noqa: B008
@@ -401,16 +407,22 @@ class RBACMiddleware:
 rbac = RBACMiddleware()
 
 
-async def require_permission(permission: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+def require_permission(permission: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """FastAPI dependency that requires specific permission.
 
     Usage:
         @app.post("/ingest/upload")
         async def upload(
             claims: dict = Depends(verify_token),
-            _ = Depends(await require_permission("ingest:upload"))
+            _ = Depends(require_permission("ingest:upload"))
         ):
             ...
+
+    Like ``require_role``, this is a plain factory: it awaits nothing, so
+    the ``async`` spelling only produced an un-awaited coroutine object
+    at the module-level call sites below.
+
+    # req: REQ-GREENBASE-003
     """
 
     def dependency(claims: dict[str, Any] = Depends(verify_token)) -> dict[str, Any]:  # noqa: B008
@@ -433,7 +445,10 @@ async def require_permission(permission: str) -> Callable[[dict[str, Any]], dict
     return dependency
 
 
-# FastAPI security dependencies for common operations
+# FastAPI security dependencies for common operations.
+# These are the dependency callables themselves (``Depends(require_admin)``),
+# not coroutines.
+# req: REQ-GREENBASE-003
 require_admin = require_role(Role.ADMIN)
 require_operator = require_role(Role.OPERATOR)
 require_viewer = require_role(Role.VIEWER)
