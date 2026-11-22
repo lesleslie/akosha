@@ -154,6 +154,12 @@ def _run(
         # saw the marker and want to terminate. SIGKILL after marker
         # detection avoids the multi-second ASGI shutdown path that
         # would otherwise blow the smoke-test budget.
+        if marker is not None and not saw_marker:
+            # Say so explicitly: without this note the caller only saw a
+            # missing marker line and had to infer the timeout.
+            captured_stderr.append(
+                f"[helper] deadline of {timeout}s expired before marker {marker!r} appeared\n"
+            )
         proc.kill()
         try:
             remaining_out, remaining_err = proc.communicate(timeout=5)
@@ -266,16 +272,29 @@ def test_python_m_akosha_mcp_imports_and_initializes_tools() -> None:
 
     The subprocess is SIGKILLed the moment the marker line appears
     (uvicorn.run() never returns cleanly; we don't want to wait for the
-    ASGI shutdown — it can take >10s and the test budget is 20s). The
-    exit code is therefore either a clean exit (0), or a signal-killed
-    one (negative). The proof of success is the marker line in stdout.
+    ASGI shutdown — it can take >10s). The exit code is therefore either a
+    clean exit (0), or a signal-killed one (negative). The proof of success
+    is the marker line in stdout.
+
+    The budget is 120s, not the helper's 60s default: this entry point
+    pays for the whole import *plus* the ASGI lifespan (cache, embeddings,
+    analytics, hot store, OTLP receiver, cold storage, KG builder) before
+    the marker is printed, and a cold ``import akosha`` alone measured
+    23.9s on this machine. A 20s budget sat below that cost and failed
+    with the helper's own SIGKILL (returncode -9) rather than on anything
+    wrong with the code under test.
+
+    # req: REQ-GREENBASE-001
     """
-    result = _run("akosha.mcp", "--help", timeout=20.0, marker="tools registered")
+    result = _run("akosha.mcp", "--help", timeout=120.0, marker="tools registered")
     # Real import errors would surface in stderr.
     assert "ImportError" not in result.stderr
     assert "ModuleNotFoundError" not in result.stderr
     # Tool registration confirms the full module init succeeded.
-    assert "tools registered" in result.stdout
+    assert "tools registered" in result.stdout, (
+        f"marker 'tools registered' never appeared.\n"
+        f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
+    )
 
 
 def test_python_m_akosha_mcp_status_exits_0_or_2() -> None:
