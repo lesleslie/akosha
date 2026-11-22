@@ -868,6 +868,15 @@ class TestGetCodeProblemsTool:
                 {"repo_path": "/repo1", "commit_hash": "abc"},
             ]
         )
+        # ``hot_store`` is an AsyncMock, so an un-stubbed accessor is itself
+        # an AsyncMock: ``graph.get("graph_data", {})`` would call ``.get``
+        # on it and get a coroutine back, which nobody awaits. Stub it with a
+        # real dict (as the sibling ``test_with_code_graph_results`` does) so
+        # the tool's graph-walking branch is actually taken.
+        # req: REQ-GREENBASE-003
+        hot_store.get_code_graph = AsyncMock(
+            return_value={"graph_data": {"nodes": []}}
+        )
         tool = captured[1]
         result = await tool(repo_path="/repo1")
         hot_store.list_code_graphs.assert_called_once_with(repo_path="/repo1", limit=100)

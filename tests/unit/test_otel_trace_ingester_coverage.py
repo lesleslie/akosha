@@ -829,6 +829,12 @@ async def test_stop_swallows_unexpected_exception_from_poll_task() -> None:
         raise RuntimeError("poll task exploded")
 
     ingester._poll_task = asyncio.ensure_future(raise_runtime())
+    # Let the task actually run before stop() touches it. Without this
+    # yield, stop() would cancel a task that had never taken a step, so the
+    # RuntimeError would never be raised and the "unexpected exception"
+    # branch would go unexercised.
+    # req: REQ-GREENBASE-003
+    await asyncio.sleep(0)
     # Suppress the unraisable warning for the always-erroring coroutine.
     ingester._poll_task.add_done_callback(lambda _t: None)
 
