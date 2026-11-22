@@ -1,10 +1,17 @@
 """Akosha data models."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    # Pydantic resolves the (string) field annotations at class-creation
+    # time, so ``datetime`` must stay importable at runtime as well.
+    from datetime import datetime
 
 
 @dataclass
@@ -19,7 +26,14 @@ class SystemMemoryUpload:
 
 
 class HotRecord(BaseModel):
-    """Hot tier record with full embeddings."""
+    """Hot tier record with full embeddings.
+
+    Pydantic v2 serialises a ``datetime`` field to ISO-8601 on its own, so
+    the former ``json_encoders`` entry was a no-op that only raised a
+    ``PydanticDeprecatedSince20`` warning at import time.
+
+    # req: REQ-GREENBASE-005
+    """
 
     system_id: str
     conversation_id: str
@@ -27,8 +41,6 @@ class HotRecord(BaseModel):
     embedding: list[float]  # FLOAT[384]
     timestamp: datetime
     metadata: dict[str, Any]
-
-    model_config = {"json_encoders": {datetime: lambda v: v.isoformat()}}
 
 
 class WarmRecord(BaseModel):
