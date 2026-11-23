@@ -75,7 +75,7 @@ class TestWebsocketAuthAuthenticator:
         """Test getting authenticator warns when the default secret is used."""
         with (
             patch("akosha.websocket.auth.AUTH_ENABLED", True),
-            patch("akosha.websocket.auth.JWT_SECRET", "dev-secret-change-in-production"),
+            patch("akosha.websocket.auth.JWT_SECRET", "dev-secret-change-in-production-now"),
             patch("akosha.websocket.auth.WebSocketAuthenticator") as MockAuthenticator,
         ):
             MockAuthenticator.return_value = object()
@@ -83,7 +83,7 @@ class TestWebsocketAuthAuthenticator:
 
         assert result is not None
         MockAuthenticator.assert_called_once_with(
-            secret="dev-secret-change-in-production",
+            secret="dev-secret-change-in-production-now",
             algorithm="HS256",
             token_expiry=TOKEN_EXPIRY,
         )
