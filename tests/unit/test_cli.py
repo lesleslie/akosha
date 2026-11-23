@@ -190,10 +190,18 @@ class TestCLIIntegration:
         self, mock_shell: MagicMock, mock_app: MagicMock
     ) -> None:
         """Shell command should construct the app and start the shell."""
-        from unittest.mock import AsyncMock
-
         shell_instance = MagicMock()
-        shell_instance.start = AsyncMock()
+        # req: REQ-GREENBASE-003 — ``AkoshaShell.start`` is intentionally
+        # *synchronous* -- it overrides ``AdminShell.start`` (also sync) and
+        # the IPython shell blocks until exit, so ``akosha.cli.shell``
+        # calls it without ``await``. An ``AsyncMock`` here makes
+        # ``start()`` return a coroutine that production never awaits,
+        # which is the "coroutine was never awaited" RuntimeWarning this
+        # test used to emit. The sync mock also pins the contract: if
+        # ``start`` ever became a coroutine function, the ``await``
+        # production would need would fail loudly here instead of
+        # silently leaking a coroutine.
+        shell_instance.start = MagicMock()
         mock_shell.return_value = shell_instance
 
         cli_module.shell(None, mode="standard", verbose=True)

@@ -80,6 +80,16 @@ class TestWebsocketServerConnection:
         so we don't expect the connection to be in server.connections yet.
         """
         mock_websocket = AsyncMock()
+        # req: REQ-GREENBASE-003 — ``on_connect`` reads ``websocket.user``
+        # with ``getattr(..., None)``. On a bare ``AsyncMock`` every
+        # attribute exists, so ``websocket.user`` is a mock and the
+        # ``user.get("user_id")`` inside ``on_connect`` returns a
+        # coroutine that nobody awaits -- the "coroutine was never
+        # awaited" RuntimeWarning. A real websocket carries no ``user``
+        # attribute unless the auth middleware set one, so ``None`` is
+        # the truthful default. The same shape is used by every
+        # ``on_connect`` call site below.
+        mock_websocket.user = None  # No authenticated user
         connection_id = "test-connection-id"
 
         await server.on_connect(mock_websocket, connection_id)
@@ -97,10 +107,12 @@ class TestWebsocketServerConnection:
 
         # Add one connection
         mock_websocket1 = AsyncMock()
+        mock_websocket1.user = None  # No authenticated user
         await server.on_connect(mock_websocket1, "conn1")
 
         # Try to add second connection (should be handled gracefully)
         mock_websocket2 = AsyncMock()
+        mock_websocket2.user = None  # No authenticated user
         await server.on_connect(mock_websocket2, "conn2")
 
         # Both should get welcome messages (max_connections is enforced by the
@@ -596,6 +608,7 @@ class TestWebsocketServerPerformance:
         import time
 
         mock_websocket = AsyncMock()
+        mock_websocket.user = None  # No authenticated user
 
         start_time = time.time()
 
@@ -681,6 +694,7 @@ class TestWebsocketServerIntegration:
         Here we simulate that full cycle.
         """
         mock_websocket = AsyncMock()
+        mock_websocket.user = None  # No authenticated user
         connection_id = "test-connection"
 
         # Simulate what the base class handler does: call on_connect then add
@@ -702,6 +716,7 @@ class TestWebsocketServerIntegration:
 
         async def connection_worker(worker_id):
             mock_websocket = AsyncMock()
+            mock_websocket.user = None  # No authenticated user
             connection_id = f"worker-{worker_id}-conn"
             await server.on_connect(mock_websocket, connection_id)
             results.append(connection_id)

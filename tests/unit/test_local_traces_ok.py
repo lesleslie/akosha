@@ -137,7 +137,6 @@ async def test_local_traces_ok_true_for_running_empty_producer_without_errors(
     so we patch those globals to the audit case before calling.
     """
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
 
     from akosha.mcp import server as mcp_server
 
@@ -150,8 +149,19 @@ async def test_local_traces_ok_true_for_running_empty_producer_without_errors(
 
     # Mock ingester shaped like the audit failure case:
     #   running=True, cycled once, no errors, poll task alive.
-    mock_poll_task = AsyncMock()
-    mock_poll_task.done.return_value = False  # otel_task_alive=True
+    #
+    # req: REQ-GREENBASE-003 — the production probe calls ``task.done()``
+    # *synchronously* -- it is ``asyncio.Task.done()``, not a coroutine.
+    # An ``AsyncMock`` returns a coroutine there, and the probe never
+    # awaits it, so the mock both leaked a "coroutine was never awaited"
+    # RuntimeWarning and evaluated ``not <coroutine>`` as False: the task
+    # computed as *not* alive even though this case is an alive poll
+    # task. A plain object with a sync ``done`` is the truthful shape; the
+    # kg refresh task further down uses the same one.
+    class _FakePollTask:
+        done = staticmethod(lambda: False)
+
+    mock_poll_task = _FakePollTask()  # otel_task_alive=True
     mock_otel = SimpleNamespace(
         otlp_endpoint="http://localhost:4318/v1/traces",
         _running=True,
@@ -429,8 +439,6 @@ async def test_knowledge_graph_ok_true_for_running_empty_producer_without_errors
     503. The new 5th disjunct (``kg_warming_up``) treats this as
     "warming up" and reports ok=True.
     """
-    from unittest.mock import AsyncMock
-
     from akosha.mcp import server as mcp_server
 
     # Ensure kg_refresh construction is enabled.
