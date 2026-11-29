@@ -546,6 +546,14 @@ class TestWebsocketServerErrorHandling:
     async def test_connection_error_handling(self, server):
         """Test error handling during connection."""
         mock_websocket = AsyncMock()
+        # req: REQ-GREENBASE-003 — ``on_connect`` reads ``websocket.user``
+        # with ``getattr(..., None)``. On a bare ``AsyncMock`` every
+        # attribute exists, so ``websocket.user`` is a mock and the
+        # ``user.get("user_id")`` inside ``on_connect`` returns a
+        # coroutine that nobody awaits -- the "coroutine was never
+        # awaited" RuntimeWarning. ``None`` is the truthful default for
+        # a websocket with no authenticated user.
+        mock_websocket.user = None  # No authenticated user
         mock_websocket.send.side_effect = Exception("Connection failed")
 
         # on_connect tries to send a welcome message - should propagate
