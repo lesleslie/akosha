@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.0] - 2026-11-29
+
+### Fixed
+
+- auth: Lengthen the default dev JWT secret above PyJWT's 32-byte floor
+- auth: Make require_role and require_permission factories, not coroutines
+- models: Drop the deprecated Pydantic json_encoders key
+- tests: Give the websocket mock an explicit absent user
+
+### Testing
+
+- Give the websocket and shell mocks the shape the code reads
+- Stub the code-graph accessor and let the poll task take a step
+- Widen the MCP entrypoint budget and stop the asyncio wrapper leaking coroutines
+
+### Internal
+
+- deps: Refresh the stale lock
+
 ## [0.28.2] - 2026-11-21
 
 ### Changed

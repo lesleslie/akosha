@@ -985,7 +985,7 @@ wheels = [
 
 [[package]]
 name = "crackerjack"
-version = "0.96.1"
+version = "0.96.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1052,9 +1052,9 @@ dependencies = [
     { name = "watchdog" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/26/1a/005b1aa0de5659dbd5afa3cf9354cb5b0252ec6b6647a6e3ac677abcb7bf/crackerjack-0.96.1.tar.gz", hash = "sha256:95a473ac89e3b8263db0a02f2dbd9477f978b22ea9b2f87ebd3a856ab0ae4812", size = 4456211, upload-time = "2026-11-21T13:35:51.593Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7a/b5/c1750917d5d20eba9bb46119a4f01d799b360f2d3ee9bd1604b7188b3139/crackerjack-0.96.2.tar.gz", hash = "sha256:0986207dfce8ba619cba62fee761bcff47ebf05710ec6e010af20a15738d0884", size = 4492472, upload-time = "2026-11-29T11:11:46.403Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/1b/09be416bcdbec67e92c1e13687b7dfb8bd3e67f79336d06669c31847f94e/crackerjack-0.96.1-py3-none-any.whl", hash = "sha256:9cc80aa2d662af2da53677aad88520f52664ea478d6fb1b02b86b8c096f7c411", size = 1300812, upload-time = "2026-11-21T13:35:49.229Z" },
+    { url = "https://files.pythonhosted.org/packages/76/f8/aa91f29b00f7c1c352ed51d69aa5dda2c89be463af09f0d643646eb3e807/crackerjack-0.96.2-py3-none-any.whl", hash = "sha256:e98fec1f92b9942773bdc9bc1c96f268e3fc385c8fb3df6991098191e3e9aabc", size = 1315778, upload-time = "2026-11-29T11:11:43.604Z" },
 ]
 
 [[package]]
@@ -2476,7 +2476,7 @@ wheels = [
 
 [[package]]
 name = "mcp-common"
-version = "0.37.1"
+version = "0.37.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -2496,9 +2496,9 @@ dependencies = [
     { name = "typer" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/04/b13e58bc4c6fc9852c833b921728c8a22cb3a7eacc865ec33ac9c9e19154/mcp_common-0.37.1.tar.gz", hash = "sha256:63ffa0da71f387bcf289d9021f351ee21c6c75f0d7bc67a08eb15519b5a6ec16", size = 1040811, upload-time = "2026-11-21T14:34:44.42Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/09/428808325087b0846121d2c66c72d0354c06f5aedf4e28cffdb782d41334/mcp_common-0.37.2.tar.gz", hash = "sha256:357fc64e3a744f6c947828027d8d272c02c3a0c58f5db351228ceff94e5d80b4", size = 1047275, upload-time = "2026-11-29T10:44:00.047Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1f/28/76927c4f37b12af3aaeb1cb1c3d79e0155406b88a8e5b9fcfb49f36376b5/mcp_common-0.37.1-py3-none-any.whl", hash = "sha256:9a9e800ffa28c6ad4f063eca78a77262ea9163c047dea7c13b9e615546857f59", size = 458501, upload-time = "2026-11-21T14:34:42.853Z" },
+    { url = "https://files.pythonhosted.org/packages/17/06/9652c12208f315460e8079bb7eed649f7f221b5a392923627adf533c19c9/mcp_common-0.37.2-py3-none-any.whl", hash = "sha256:4f0941844bafafabdfc59ef31167abc88605b528c26c6146effe4540c3a87590", size = 459346, upload-time = "2026-11-29T10:43:58.521Z" },
 ]
 
 [[package]]
@@ -2921,7 +2921,7 @@ wheels = [
 
 [[package]]
 name = "oneiric"
-version = "0.39.1"
+version = "0.39.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aioboto3" },
@@ -2945,9 +2945,9 @@ dependencies = [
     { name = "typer" },
     { name = "watchfiles" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/b5/da6e9cd8e323c7e6e9e102fe62feb434ff419ed1150f79c513606de7780d/oneiric-0.39.1.tar.gz", hash = "sha256:6ea506649ca36fd0e002747bcac0947810ceae877b09b6d9cc242a5077bf5294", size = 1924853, upload-time = "2026-11-21T14:27:37.829Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/65/42/64e150fc4899456c11bcdead62257b672f9b7976de0a80bd90c70eeb4a49/oneiric-0.39.2.tar.gz", hash = "sha256:3c0474b5ba69f5a07fc7e42b6246a5a8dad1b0d295b47ba4e9f6178771421cb1", size = 1927965, upload-time = "2026-11-29T10:47:04.043Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/ab/e3110f4c005971e7d929371f06844ccf9e004a19c71696fd56db4e9f4206/oneiric-0.39.1-py3-none-any.whl", hash = "sha256:08e6ddd15e8d08bc85e93c994e65a9dc7679f193b7e1ae56a36c4c7b1e153175", size = 553386, upload-time = "2026-11-21T14:27:36.156Z" },
+    { url = "https://files.pythonhosted.org/packages/97/92/07afddd7a1123efc5d83a36672e3f64acf835018fe1655c9a0e71fc69735/oneiric-0.39.2-py3-none-any.whl", hash = "sha256:9e600abc24d577beed09848f6b36f299164ab1876b697399414035ea12bfc720", size = 553691, upload-time = "2026-11-29T10:47:02.629Z" },
 ]
 
 [[package]]
@@ -4502,7 +4502,7 @@ wheels = [
 
 [[package]]
 name = "session-buddy"
-version = "0.39.1"
+version = "0.39.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -4529,9 +4529,9 @@ dependencies = [
     { name = "typer" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4c/25/6f1f224ff4d0b5d027a015f15c23f4b4a48d493626618d34b9d1110b4eb6/session_buddy-0.39.1.tar.gz", hash = "sha256:d515839521bd116ba4a928d09511d8c53c118a4a8ddc8319b4adf66c38af0511", size = 3977710, upload-time = "2026-11-21T18:26:16.359Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2a/7f/addf5a5d977ce30d102a39c11a0689902746bcaec309ebbc00c301dd4cf7/session_buddy-0.39.2.tar.gz", hash = "sha256:aae23453e95d527daec8ed1fffc5e40dcd162551bc7ecf329dcfe3e3ab5546ed", size = 3994446, upload-time = "2026-11-29T11:33:00.278Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/39/8b/1d8ce22dabd84e0a5f93273bc965fb84ff18ee4c44ed5bac1686efc7d387/session_buddy-0.39.1-py3-none-any.whl", hash = "sha256:9c8f74ee33981274547183f97ae307dacc82535e922c4b64bbfee829d7488ee1", size = 1293421, upload-time = "2026-11-21T18:26:14.519Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/f6/6b5f162a7528fa34d8d2be83304f1adc8536df440393ce337c2f96b30949/session_buddy-0.39.2-py3-none-any.whl", hash = "sha256:25e38f4206c95710c082456a454b7818ab26aaeea9b7775c215362046a92aa39", size = 1295636, upload-time = "2026-11-29T11:32:58.302Z" },
 ]
 
 [[package]]
@@ -5020,20 +5020,20 @@ wheels = [
 
 [[package]]
 name = "types-psutil"
-version = "7.2.2.20261111"
+version = "7.2.2.20261122"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/9c/30/9eb9f10b074aa0cb3456ad3469716169d0af6de58096719f31cb065aac68/types_psutil-7.2.2.20261111.tar.gz", hash = "sha256:d677119c44fb80cc9be41d8ac731f08bf89974bb1daa49b6688665a9d7224f42", size = 27439, upload-time = "2026-11-11T08:32:33.155Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/af/c3/f2b13b3a78628887c407bee49eed3e8bfb5e23e2e8407c31146269226215/types_psutil-7.2.2.20261122.tar.gz", hash = "sha256:30879c88d871c99f4a632cb17826ce8ec55de2c4884ed84e4f8f293b91c6439e", size = 27671, upload-time = "2026-11-22T09:00:03.397Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c1/c2/6a9d0b3e4f55ad008891dda1f9316b077f28c22274c58869f8047f7d6b74/types_psutil-7.2.2.20261111-py3-none-any.whl", hash = "sha256:054f7b635fc908d3d27e49e8d274fbfed115a1a859f2edeae17519c0238286a1", size = 33394, upload-time = "2026-11-11T08:32:32.097Z" },
+    { url = "https://files.pythonhosted.org/packages/78/da/cc4e00f377450ebc69075f10eea90dce14a534e789426367347e1a1a64b2/types_psutil-7.2.2.20261122-py3-none-any.whl", hash = "sha256:ee60d47cddb6ecace68aeb5326bce47fef706a00f728df7ec27dae31d4ed8472", size = 33505, upload-time = "2026-11-22T09:00:02.507Z" },
 ]
 
 [[package]]
 name = "types-pyyaml"
-version = "6.0.12.20261113"
+version = "6.0.12.20261122"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/4d/8b/ba599d956693dbc98e170f32097128bdea0a17f9d42b0b490fa749c12b1a/types_pyyaml-6.0.12.20261113.tar.gz", hash = "sha256:0828be2580fd94151182364f4d0158e4de62fdbeeb8d4296f7f7d2b6c22bb640", size = 19017, upload-time = "2026-11-13T08:51:21.488Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/fe/e4d32b089d06f3b5d2f3f1909b1cb450ce2e18ea6e2c1863d2b29ad0090e/types_pyyaml-6.0.12.20261122.tar.gz", hash = "sha256:7fa577c893a1db255cbb02320884ffcb97b7a219fe515bec6c5f15d5d3af41ed", size = 19093, upload-time = "2026-11-22T08:57:28.481Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/2e/36fc0941a40ef066dbc8abac41bbbefb41389f547c779aef832aea6b873d/types_pyyaml-6.0.12.20261113-py3-none-any.whl", hash = "sha256:3600749e613748afdc4327f0b17c3296cf880cdbc7335f320007abd9dd815f67", size = 21321, upload-time = "2026-11-13T08:51:20.417Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/71/8dc5553ca25c3a4799ce789f8300d2c3933d427585222c431c77450ed60d/types_pyyaml-6.0.12.20261122-py3-none-any.whl", hash = "sha256:689fbbe883b60471166dede9dba6ac0dbdbcf0ea98062d7ec195430f5bbdb009", size = 21356, upload-time = "2026-11-22T08:57:27.509Z" },
 ]
 
 [[package]]
