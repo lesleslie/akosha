@@ -15,7 +15,8 @@ dependencies = [
     "pydantic-settings>=2.0",
     # duckdb is resolved by the importing process, so this spec decides the
     # version the substrate actually runs on. Stable 2.0.x only, and no
-    # pre-releases: see the `duckdb` entry under [tool.uv] below for why.
+    # pre-releases: see the `duckdb` entry in the uv tool settings below for
+    # why.
     "duckdb>=2.0.1,<2.1",
     "oneiric>=0.33",
     "typer>=0.12.0",  # CLI framework
