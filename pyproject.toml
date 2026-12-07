@@ -81,6 +81,11 @@ text = "BSD-3-CLAUSE"
 # adopted before it ships -- but duckdb, which is the package this repo
 # most needs to agree on with oneiric, is carved out of it (see
 # `prerelease-package` below).
+#
+# That skew is what the carve-out prevents, and it is why the upper bound
+# on the spec is part of the policy rather than good hygiene: the bound and
+# the prerelease carve-out together are what keep akosha and oneiric on ONE
+# duckdb version. Both now resolve 2.0.1.
 prerelease = "allow"
 
 # The repo-wide `prerelease = "allow"` above also lets uv adopt a redis
