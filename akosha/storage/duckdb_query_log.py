@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -46,29 +46,18 @@ class Executable(Protocol):
     oneiric and would change under us.
     """
 
-    def execute(self, sql: str, /) -> object:
-        """Run one statement.
+    def execute(self, sql: str, parameters: list[Any], /) -> object:
+        """Run one parameterised statement.
 
-        Positional-only: DuckDB names its own parameter ``query``, and a
-        named parameter here would make the raw ``DuckDBPyConnection``
-        (whose parameter is called ``query``) incompatible with this
-        protocol.
+        Positional-only: DuckDB names its own parameters ``query`` and
+        ``parameters``, and a named parameter here would make the raw
+        ``DuckDBPyConnection`` incompatible with this protocol.
         """
         ...
 
 
 #: Environment variable naming the directory the query logs go to.
 QUERY_LOG_DIR_ENV = "AKOSHA_DUCKDB_QUERY_LOG_DIR"
-
-
-def _quote_literal(value: str) -> str:
-    """Quote a Python string as a DuckDB string literal.
-
-    DuckDB's ``SET`` takes a literal, not a bound parameter, so the path has
-    to be escaped by hand. Doubling the single quote is DuckDB's own escape
-    for it.
-    """
-    return "'" + value.replace("'", "''") + "'"
 
 
 def apply_query_log(conn: Executable | None, source: str) -> Path | None:
@@ -107,7 +96,12 @@ def apply_query_log(conn: Executable | None, source: str) -> Path | None:
 
     log_path = directory / f"{source}_queries.log"
     try:
-        conn.execute(f"SET log_query_path = {_quote_literal(str(log_path))}")
+        # The path is BOUND, not interpolated. DuckDB's SET accepts a
+        # prepared-statement parameter, so the log path never becomes part
+        # of the SQL text -- there is no quoting to get wrong and no
+        # injection surface even though the path comes from the
+        # environment.
+        conn.execute("SET log_query_path = ?", [str(log_path)])
     except Exception as exc:
         logger.warning(
             "duckdb query log could not be enabled on the %s connection (%s); continuing unlogged",

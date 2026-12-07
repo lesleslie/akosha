@@ -18,7 +18,6 @@ import pytest
 
 from akosha.storage.duckdb_query_log import (
     QUERY_LOG_DIR_ENV,
-    _quote_literal,
     apply_query_log,
 )
 
@@ -146,11 +145,23 @@ class TestFailuresAreNotFatal:
         assert any("continuing unlogged" in r.message for r in caplog.records)
 
 
-class TestQuoteLiteral:
-    """DuckDB's SET takes a literal, so the path is escaped by hand."""
+class TestThePathIsBoundNotInterpolated:
+    """The log path must never become part of the SQL text.
 
-    def test_plain_path(self) -> None:
-        assert _quote_literal("/tmp/queries") == "'/tmp/queries'"
+    DuckDB's SET accepts a prepared-statement parameter, so the path is
+    bound rather than interpolated: there is no quoting to get wrong, and
+    no injection surface even though the path comes from the environment.
+    """
 
-    def test_single_quote_is_doubled(self) -> None:
-        assert _quote_literal("/tmp/it's/queries") == "'/tmp/it''s/queries'"
+    def test_a_path_with_a_quote_is_taken_literally(self, monkeypatch, tmp_path) -> None:
+        awkward = tmp_path / "it's queries"
+        monkeypatch.setenv(QUERY_LOG_DIR_ENV, str(awkward))
+        conn = duckdb.connect()
+        path = apply_query_log(conn, "hot")
+        assert path is not None
+        assert path.name == "hot_queries.log"
+        # The statement ran, and it wrote where it was told to.
+        conn.execute("SELECT 1").fetchall()
+        conn.close()
+        assert path.exists()
+        assert "SELECT 1" in path.read_text(encoding="utf-8")

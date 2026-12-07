@@ -13,19 +13,9 @@ dependencies = [
     "httpx2>=0.28.1",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
-    # duckdb is resolved by the importing process, so this spec is what
-    # decides the version the substrate actually runs on. It is held to the
-    # STABLE 2.0.x line and takes no pre-releases (see [tool.uv] below):
-    # the previous `>=2.0.0.dev0` floated to 2.1.0.dev2611161157, an alpha
-    # cut from duckdb commit 6f053d3d8f (2026-11-16) on the 2.1.0 feature
-    # branch, which upstream abandoned the same day. That build carries a
-    # data race in PhysicalBlockwiseNLJoin — the shared `gstate.right_outer`
-    # marker is written from several pipeline threads with no mutex —
-    # fixed upstream on 2026-11-23 (20f4fbf399) and never published as a
-    # wheel, because the 2.1.0 line was dropped.
-    #
-    # It is not a hypothetical: this server aborted on 2026-12-06 with a
-    # native heap corruption inside that operator.
+    # duckdb is resolved by the importing process, so this spec decides the
+    # version the substrate actually runs on. Stable 2.0.x only, and no
+    # pre-releases: see the `duckdb` entry under [tool.uv] below for why.
     "duckdb>=2.0.1,<2.1",
     "oneiric>=0.33",
     "typer>=0.12.0",  # CLI framework
@@ -114,6 +104,20 @@ prerelease = "allow"
 # defects forever. The `duckdb>=2.0.1,<2.1` spec above then has only
 # stable releases to choose from, and akosha and oneiric stay on the same
 # version -- which is what this whole block exists to guarantee.
+#
+# WHY duckdb and not the other packages: the previous spec,
+# `duckdb>=2.0.0.dev0`, floated to 2.1.0.dev2611161157 -- an alpha cut from
+# duckdb commit 6f053d3d8f (2026-11-16) on the 2.1.0 feature branch, which
+# upstream abandoned the same day. That build carries a data race in
+# PhysicalBlockwiseNLJoin, where the shared `gstate.right_outer` marker is
+# written from several pipeline threads with no mutex. Upstream fixed it on
+# 2026-11-23 (20f4fbf399, "Synchronize blockwise outer-join match flags")
+# and never published a wheel carrying the fix, because the 2.1.0 line was
+# dropped.
+#
+# It is not a hypothetical: this server aborted on 2026-12-06 with a native
+# heap corruption inside that operator. The decision record is
+# docs/decisions/2026-12-06-duckdb-stable-only.md.
 #
 # Drop the redis override once fakeredis ships the fix:
 # https://github.com/cunla/fakeredis-py/issues
