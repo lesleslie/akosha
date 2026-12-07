@@ -26,6 +26,7 @@ from fastmcp import FastMCP
 from akosha import __version__
 from akosha.mcp.oneiric_runtime import report_runtime_to_oneiric
 from akosha.observability.otlp_receiver import OTLPReceiver
+from akosha.storage.duckdb_query_log import apply_query_log
 from akosha.storage.hot_store import HotStore
 
 if TYPE_CHECKING:
@@ -1053,6 +1054,12 @@ async def _lifespan_init_hot_store(create_hot_store: Any) -> Any:
         database_path=_hot_cfg.path,
     )
     await hot_store.initialize()
+    # Off unless AKOSHA_DUCKDB_QUERY_LOG_DIR is set. The server aborted on
+    # 2026-12-06 with a heap corruption inside DuckDB's
+    # PhysicalBlockwiseNLJoin, and the crash report names the operator but
+    # not the statement -- so a recurrence has to be able to name it. See
+    # akosha.storage.duckdb_query_log.
+    apply_query_log(getattr(hot_store, "conn", None), "hot")
     logger.info(
         "Hot store initialized (%s, backend=%s, path=%s)",
         type(hot_store).__name__,
@@ -1939,6 +1946,10 @@ def create_app(mode: Any | None = None) -> FastMCP:
                 # ``create_warm_store`` union to narrow the type for ty.
                 aging_warm_store = cast("WarmStore", create_warm_store(backend="duckdb-ssd"))
                 await aging_warm_store.initialize()
+                # The warm tier gets its own log file, so the two tiers'
+                # statements do not interleave. See
+                # akosha.storage.duckdb_query_log.
+                apply_query_log(getattr(aging_warm_store, "conn", None), "warm")
                 aging_service = AgingService(hot_store=hot_store, warm_store=aging_warm_store)
                 logger.info(
                     "AgingService initialized (warm_store=%s)", type(aging_warm_store).__name__
