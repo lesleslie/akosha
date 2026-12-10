@@ -2177,6 +2177,7 @@ ______________________________________________________________________
 | Split brain from fail-soft | High | D6 — never fall back to a different backend; the operator picks (i) fail loud or (ii) disable the tier |
 | 25 orphaned shard tables left in `akosha_pgvector` | Low | Drop during the migration |
 | Consumer-group leak recurs | Medium | Fix `_auto_consumer_name` to be per-process; add a group-size guard |
+| A multi-tenant deployment shares one index | Medium | D2 — the logical (indexed `system_id`) predicate keeps one table and one index, so every query must carry the tenant. The predicate is the boundary; a query without it sees every tenant's rows. Partition by `system_id` instead and give up the single-index property — the operator picks (§12) |
 
 ______________________________________________________________________
 
