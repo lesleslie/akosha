@@ -1417,12 +1417,22 @@ document before its last edit. All are fixed.
   `create_warm_store` still declared `-> WarmStore | PgvectorWarmStore`
   and returned one of them — an annotation naming two types that no longer
   exist. No bullet repointed the factory, `AgingService` or
-  `ColdExporter` at Oneiric's adapter. **Done 2026-12-10**: §2.4 names
-  every reference, across all **four** files that name the deleted
-  classes — `akosha/storage/__init__.py` (`:28-29`, `:75`, `:79`, `:276`,
-  `:310`, `:356`, `:357`, `:362`), `akosha/main.py` (`:14`, `:20`, `:154`,
-  `:241`, `:583`), `akosha/mcp/server.py` (`:35`) and
-  `akosha/storage/cold_exporter.py` (`:29`).
+  `ColdExporter` at Oneiric's adapter. **Done 2026-12-10**: §2.4 named
+  the references across the files that name the deleted classes *as of
+  that round* — `akosha/storage/__init__.py` (`:28-29`, `:75`, `:79`,
+  `:276`, `:310`, `:356`, `:357`, `:362`), `akosha/main.py` (`:14`, `:20`,
+  `:154`, `:241`, `:583`), `akosha/mcp/server.py` (`:35`) and
+  `akosha/storage/cold_exporter.py` (`:29`). **2026-12-10 (thirteenth,
+  fourteenth and fifteenth reviews)**: this box said "**every**
+  reference, across all **four** files", and it was wrong twice over —
+  **this box's own list** omitted `akosha/storage/aging.py` (`:18`,
+  `:37`), which §2.4 named at that round, and "every reference" was a
+  completeness claim from a snapshot. **The count in this box is now
+  stated as what it is — the count at that round** — and the enumeration
+  is a snapshot the implementer re-derives. §2.4 has since gained three
+  further code sites (`akosha/mcp/server.py:1947`'s cast,
+  `akosha/storage/__init__.py:297`'s isinstance,
+  `akosha/storage/cold_exporter.py:240`'s annotation).
 - [x] **`fetch_older_than` had no adapter to implement it.** D7's store API
   lists the method, but Oneiric's `PgvectorAdapter` exposes only `search`,
   `insert`, `upsert`, `delete`, `get`, `count`, `create_collection`,
@@ -1494,7 +1504,8 @@ docstring instead of an import. All are fixed.
   of forty. The file that fell off the end was `akosha/storage/aging.py`,
   which names the deleted classes twice: the import at `:18` and the
   `warm_store: WarmStore` annotation on `AgingService.__init__` at `:37`.
-  It is **five** files. **Done 2026-12-10**: §2.4 names all five.
+  It is **five** files — the count at that round. **Done 2026-12-10**:
+  §2.4 named all five.
 - [x] **Three more suites break than the four named.** The gate asserts
   "`warm_store.conn` is no longer referenced anywhere", and three suites
   that name the deleted classes were unnamed:
@@ -1648,17 +1659,108 @@ on `main`.
   first blocks work, the second lets it through. **2026-12-10 (ninth
   review)**: two more corrections to that same text. The claim that all
   seven are "a collection-time `ImportError`" was false — four of them
-  (`main.py:20`, `mcp/server.py:35`, `cold_exporter.py:29`,
-  `aging.py:18`) sit under `if TYPE_CHECKING:` and never execute, so
+  (`akosha/main.py:20`, `akosha/mcp/server.py:35`,
+  `akosha/storage/cold_exporter.py:29`, `akosha/storage/aging.py:18`) sit under `if TYPE_CHECKING:` and never execute, so
   they break the **type checkers**, not collection; only `main.py:14`
-  and `storage/__init__.py:28`, `:29` are module-scope. And the
+  and `akosha/storage/__init__.py:28`, `:29` are module-scope. And the
   class-name pattern was unanchored, so a bare `WarmStore` also matched
   `class TestGetWarmStorePath:` — a surviving API, `get_warm_store_path`,
   re-exported at `akosha/storage/__init__.py:86` — a docstring, and the
   log lines at `akosha/main.py:257`, `:267` and `:563`, none of which
   §2.4 tasks. The pattern is now anchored (`\bWarmStore\b`) and the
   rule is stated once for both greps: **code only — no comments, no
-  prose, no string literals.**
+  prose, no string literals.** **2026-12-10 (tenth review)**: one more
+  suite was named nowhere while §2.4 asserted exclusivity — "**One more**
+  breaks at collection and also needs an edit of its own".
+  `tests/unit/test_main_lifecycle.py` is the sibling caller:
+  `TestStorageHelper.test_storage_runs_and_cleans_up` (`:637-660`)
+  imports `akosha.main.test_storage` (`:652`) and awaits it (`:659`), and
+  `test_module_main_block_executes` (`:678`) asserts
+  `"asyncio.run(test_storage())"` in `main.py`'s **source text** — so
+  **deleting** `test_storage()` (`akosha/main.py:571`, whose `WarmStore` construction is at `:583`) breaks
+  it with an `ImportError` at `:652`, and **repointing** it breaks it
+  with a DSN failure — neither is a clean collection error. §2.4 now names it and drops the exclusive "one
+  more". **The same review's second finding was checked and rejected**:
+  it claimed `akosha/mcp/server.py` reaches `akosha.storage` at `:28-29`
+  and that `:30` is blank. It is not — `:29` is
+  `from akosha.storage.duckdb_query_log import apply_query_log` and
+  `:30` is `from akosha.storage.hot_store import HotStore`, so the
+  range is `:29-30` as the plan says, and `:31` is the blank line. The
+  plan keeps `:29-30`. **2026-12-10 (eleventh review)**: the exclusion
+  rule was still one notch too coarse, and it was the rule — not the
+  enumeration — that was wrong. "No string literals" exempted
+  `akosha/mcp/server.py:1947`'s
+  `cast("WarmStore", create_warm_store(backend="duckdb-ssd"))`, which is
+  a forward reference the type checkers resolve: once `WarmStore` is
+  deleted it goes red, and the grep went green with it alive. The
+  `monkeypatch.setattr` targets at
+  `tests/unit/test_graceful_shutdown.py:296` and `:319` are the same
+  kind of string. The enumeration was short too — four log-message
+  strings, not three (`akosha/main.py:257`, `:267`, **`:558`**,
+  `:563`). **The rule is now "excluded by enumeration, not by
+  pattern"**, with the comments, the docstrings and the log strings
+  listed, and **a string literal that names a symbol counts as code**.
+  The gate greps and then resolves each remaining hit by hand, because
+  no pattern tells a log message from a reference.
+  **2026-12-10 (twelfth review)**: the enumeration was incomplete a
+  third time — `akosha/main.py:234` (a comment) and
+  `tests/unit/test_warm_store_config.py:234` (a docstring) were
+  unlisted, so "everything else is a reference to repoint" misfiled
+  them — and the `PgvectorWarmStore` side had no exclusion coverage at
+  all. Three **code** sites were also missing from §2.4's repoint list:
+  `akosha/mcp/server.py:1947`'s `cast("WarmStore", …)`,
+  `akosha/storage/__init__.py:297`'s `isinstance` check, and
+  `akosha/storage/cold_exporter.py:240`'s parameter annotation. **The
+  durable fix is to stop claiming completeness from a list of a moving
+  tree** — the same shape as the plan's own checklist count, which this
+  branch already learned not to restate. **The rule binds** ("every hit
+  is resolved by hand; comments, docstrings and log-message text are
+  excluded, and everything else is a reference to repoint"), the
+  excluded-hit list is explicitly a **snapshot of the tree at this
+  round**, and the **code** references — the load-bearing list — live in
+  §2.4. One more correction: `test_storage` is
+  *defined* at `akosha/main.py:571`; `:583` is the `WarmStore` line
+  inside it. **2026-12-10 (thirteenth review)**: the snapshot's fallback
+  clause was pointed the **unsafe way**, and that is the finding that
+  matters. "treats a hit it omits as one more exclusion" told the
+  implementer to *skip* whatever the snapshot did not list — which is
+  the false-green gate this branch exists to prevent, and it
+  contradicted the rule two lines above ("everything else is a reference
+  to repoint"). **The rule is now: an unclassified hit defaults to
+  *reference*, never to exclusion**, and the snapshot is a reading aid,
+  not a permission slip. A second finding was checked and **rejected**:
+  it claimed `tests/unit/test_main_lifecycle.py` has no module-scope
+  `akosha` import and so fails at run time. It does — `:31` is
+  `from akosha.main import (` at **module scope**, the same anchor its
+  sibling `test_graceful_shutdown.py:12` uses — so it breaks at
+  collection, and §2.4's lead-in was right while its *mechanism* cited
+  the function-local lines (`:652`, `:678`) instead of `:31`. §2.4 now
+  cites `:31`, and names `akosha/main.py:12` for the chain. The
+  completeness claim about §2.4's code list is withdrawn, and the path
+  qualification in one parenthetical is now uniform.
+  **2026-12-10 (fourteenth review)**: three more, all in the gate
+  text. The completeness claim was still asserted in two places —
+  the gate bullet said §2.4's list "is the load-bearing one", and the
+  twenty-ninth round's audit box still said "§2.4 names every
+  reference, across all **four** files", which was false on its own
+  terms: §2.4 now names **five** files (`akosha/storage/aging.py`
+  was missing) and three further code sites, and
+  `tests/unit/test_warm_store_config.py`'s constructions at `:243`,
+  `:251` and `:259` are code references to the deleted classes that
+  §2.4 does not list at all. Both claims are now stated as what
+  they are — a count at that round, and a snapshot to re-derive.
+  "Seven module-path import lines exist today" was `akosha/`-scoped
+  while the gate's scope is both trees, and `tests/` adds **eleven**
+  more; both counts are now in the text. And **one reference has no
+  greppable token at all**:
+  `akosha/mcp/server.py:1952`'s
+  `apply_query_log(getattr(aging_warm_store, "conn", None), "warm")`
+  reaches the connection through `getattr`, so no grep for `.conn` or
+  for the class names ever meets it. The runtime effect is benign
+  (`apply_query_log` returns `None` for a `None` connection), but the
+  plan's own rule calls it code, and the gate now carries it as a
+  **named** site rather than a searched one — the first reference in
+  this census that no pattern can reach.
   Sites §2.4 had been citing were
   dropped by this branch's rewrite and are cited again
   (`test_aging_warm_roundtrip.py` `:68` and `:87`), and
@@ -2507,7 +2609,8 @@ The aging service and cold exporter currently speak DuckDB SQL against
   no `insert_batch`, no `.conn`) are removed once 2.2 is live.
 - [ ] **Every reference to the two deleted classes is repointed, not just
   the factory.** With `WarmStore` and `PgvectorWarmStore` gone, **five
-  files** still name them. `akosha/storage/__init__.py` owns most of it:
+  files in `akosha/`** still name them, and the suites below add their
+  own in `tests/`. `akosha/storage/__init__.py` owns most of it:
   the imports (`:28-29`), the `__all__` entries (`:75`, `:79`), the
   `effective_warm_backend` annotation (`:276`), the `create_warm_store`
   return type (`:310`) and the three constructions (`:356`, `:357`,
@@ -2516,10 +2619,20 @@ The aging service and cold exporter currently speak DuckDB SQL against
   `self.warm_store` (`:154`), calls the factory (`:241`) and constructs a
   `WarmStore` directly inside its `test_storage` smoke test (`:583`, the
   function at `:571`). `akosha/mcp/server.py` imports `WarmStore` under
-  `TYPE_CHECKING` (`:35`), `akosha/storage/cold_exporter.py` does the
-  same (`:29`), and `akosha/storage/aging.py` does too — the import at
-  `:18` (under `TYPE_CHECKING`) and the `warm_store: WarmStore`
-  annotation on `AgingService.__init__` (`:37`). Say what each site
+  `TYPE_CHECKING` (`:35`) **and casts to it in a string**
+  (`cast("WarmStore", create_warm_store(backend="duckdb-ssd"))`,
+  `:1947`) — a forward reference the type checkers resolve, so it goes
+  red when the class is deleted; **and it reaches the warm store's
+  connection without a `.conn` token at all**
+  (`apply_query_log(getattr(aging_warm_store, "conn", None), "warm")`,
+  `:1952`), which no grep for `.conn` or for the class names can
+  surface — so it is named here;
+  `akosha/storage/cold_exporter.py` imports
+  it the same way (`:29`) and annotates its parameter with it (`:240`);
+  and `akosha/storage/aging.py` does too — the import at `:18` (under
+  `TYPE_CHECKING`) and the `warm_store: WarmStore` annotation on
+  `AgingService.__init__` (`:37`). `akosha/storage/__init__.py` also
+  *tests* the class with `isinstance` (`:297`). Say what each site
   receives once the store is Oneiric's adapter — and what
   `create_warm_store` returns, since its annotation names two types that
   will not exist.
@@ -2620,18 +2733,30 @@ The aging service and cold exporter currently speak DuckDB SQL against
   `warm.conn.execute` at `:205`, `:324`, `:384`, `:505`, `:524`, and the
   file's only literal `warm_store.conn.execute` hits at `:275`, `:291`),
   `tests/unit/test_warm_store_config.py` (imports at `:193`, `:205`,
-  `:218`, `:241`, `:249`, `:257`; asserts at `:200`, `:211`, `:225`),
+  `:218`, `:241`, `:249`, `:257`; asserts at `:200`, `:211`, `:225`;
+  constructs at `:243`, `:251`, `:259`),
   `tests/integration/test_full_integration.py` (`:11`, **module scope**;
   constructs one at `:23`), and
   `tests/scripts/test_data_ingestion.py` (`:26`, also **module scope**;
   `warm_store.conn.execute("SHOW TABLES")` at `:121` —
   `pyproject.toml:227`'s `testpaths = ["tests"]` collects
-  `tests/scripts/`). **One more breaks at collection and also needs an
-  edit of its own**: `tests/unit/test_graceful_shutdown.py` imports
-  `akosha.main` at `:12` — which imports `akosha.storage` at `:12` — so
-  it dies at collection like the rest, *and* it patches
+  `tests/scripts/`). **Two more break at collection and need an edit of
+  their own.** `tests/unit/test_graceful_shutdown.py` imports `akosha.main` at
+  **module scope** (`:12`) — and `akosha/main.py:12` imports
+  `akosha.storage` — so it dies at collection like the rest, *and* it
+  patches
   `main_module.WarmStore` at `:296` and `:319`, which are edits of their
-  own. **One carries a literal hit on top of a real dependency**:
+  own. `tests/unit/test_main_lifecycle.py` is its **sibling**, and was
+  named nowhere: it imports `akosha.main` at **module scope** (`:31`) — so
+  it dies at collection for the same reason — and
+  `TestStorageHelper.test_storage_runs_and_cleans_up` (`:637-660`)
+  imports `akosha.main.test_storage` (`:652`) and awaits it (`:659`), and `test_module_main_block_executes` (`:678`) asserts
+  `"asyncio.run(test_storage())"` in `main.py`'s **source text** — so
+  **deleting** `test_storage()` (`akosha/main.py:571`, whose `WarmStore` construction is at `:583`) breaks
+  this suite too, with an `ImportError` at `:652`, and **repointing** it
+  breaks it with a DSN failure — neither is a clean collection error. It needs the same treatment as
+  the monkeypatches above. **One carries a literal hit on top of a real
+  dependency**:
   `tests/unit/test_aging.py:61` sets `warm_store.conn = None` on a local
   `AsyncMock` (`:57`), so the line is no dependency — but the suite
   imports `akosha.storage.aging` at module scope (`:11`), so it breaks
@@ -3233,26 +3358,47 @@ HTTP status code**:
   see them: the module paths `akosha.storage.warm_store` and
   `akosha.storage.pgvector_warm_store`, and the class names `WarmStore`
   and `PgvectorWarmStore`, must have no reference left in `akosha/` or
-  `tests/`. **Seven module-path import lines exist today** —
+  `tests/`. **Seven module-path import lines exist today in `akosha/`** —
   `akosha/main.py:14`, `:20`, `akosha/mcp/server.py:35`,
   `akosha/storage/cold_exporter.py:29`, `akosha/storage/aging.py:18` and
-  `akosha/storage/__init__.py:28`, `:29` — and **only three of them
-  break at collection**: `akosha/main.py:14` and
+  `akosha/storage/__init__.py:28`, `:29` — and `tests/` adds **eleven**
+  more, so the gate's scope is both trees and both counts are part of
+  the sweep. **Only three of the seven break at collection**: `akosha/main.py:14` and
   `akosha/storage/__init__.py:28`, `:29` are module-scope. The other
-  four (`main.py:20`, `mcp/server.py:35`, `cold_exporter.py:29`,
-  `aging.py:18`) sit under `if TYPE_CHECKING:` and never execute, so
+  four (`akosha/main.py:20`, `akosha/mcp/server.py:35`,
+  `akosha/storage/cold_exporter.py:29`, `akosha/storage/aging.py:18`) sit under `if TYPE_CHECKING:` and never execute, so
   they break the **type checkers** instead — which is why §2.4 labels
   each of them that way. **A gate that greps only `.conn` would pass
   while all seven remain**, which is the defect this whole census exists
   to close: the subject is *imports*, and the pattern has to reach them.
-  **The class-name pattern is anchored** (`\bWarmStore\b`), and **prose
-  and string literals are excluded**, because a bare `WarmStore` also
-  matches `class TestGetWarmStorePath:` — a surviving API,
-  `get_warm_store_path`, re-exported at
-  `akosha/storage/__init__.py:86` — a docstring, and the log lines at
-  `akosha/main.py:257`, `:267` and `:563`. **The rule is the one the
-  `.conn` grep already uses: code only — no comments, no prose, no
-  string literals.**
+  **The class-name pattern is anchored** (`\bWarmStore\b` and
+  `\bPgvectorWarmStore\b`), so it stops matching
+  `class TestGetWarmStorePath:` — a surviving API, `get_warm_store_path`,
+  re-exported at `akosha/storage/__init__.py:86`. **The rule is what
+  binds, and it is short: every hit the grep returns is resolved by
+  hand — comments, docstrings and log-message text are excluded, and
+  everything else is a reference to repoint.** No pattern tells a log
+  message from a symbol reference, so the rule is applied by a person,
+  not by a flag. **The excluded-hit list is a snapshot of the tree at
+  this round, not a claim of completeness** — this branch has already
+  found three hits a hand-written list missed (`akosha/main.py:558`,
+  `akosha/main.py:234`,
+  `tests/unit/test_warm_store_config.py:234`), so the implementer
+  re-derives the list, and **treats each hit the snapshot omits as one
+  more item to adjudicate by hand — an unclassified hit defaults to
+  *reference*, never to exclusion.** The snapshot is a reading aid, not
+  a permission slip: skipping what it does not list is the false-green
+  gate this branch exists to prevent. **One reference has no greppable
+  token at all**, so it can only be named rather than found:
+  `akosha/mcp/server.py:1952`'s
+  `apply_query_log(getattr(aging_warm_store, "conn", None), "warm")`
+  reaches the warm store's connection through `getattr`, so neither the
+  `.conn` grep nor the class-name greps ever meet it. The plan's own
+  rule calls it code — the runtime effect is benign, `apply_query_log`
+  returns `None` for a `None` connection — and the gate carries it as a
+  **named** site rather than a searched one.
+  **§2.4 names the code references**, and that enumeration is a
+  snapshot too — adjudicate every grep hit by hand.
 - [ ] `/health` `_aggregate.status` is `ok` with `data_feeds_ok: true` —
   not `warming_up`.
 
