@@ -113,7 +113,7 @@ pytest -v --tb=short
 
 **Hot Tier (0-7 days)**:
 
-- Storage: DuckDB in-memory + Redis cache
+- Storage: DuckDB in-memory
 - Purpose: Real-time search, recent analytics
 - Characteristics: Full embeddings, sub-100ms latency
 - Access: Most frequent queries
@@ -189,8 +189,9 @@ pytest -v --tb=short
 ### Cache Layer
 
 - L1 in-process cache via DuckDB hot-store; L2 Redis is currently disabled.
-  The historical `akosha/cache/layered_cache.py` module was removed; do
-  not reintroduce a top-level `akosha/cache/` package.
+  The historical `akosha/cache/layered_cache.py` module was removed, and
+  the rest of the top-level `akosha/cache/` package with it; do not
+  reintroduce that package.
 
 ### API Layer (`akosha/api/`)
 

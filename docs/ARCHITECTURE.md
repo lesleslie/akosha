@@ -91,7 +91,7 @@ sequenceDiagram
 
 #### Hot Tier (0-7 days)
 
-**Technology**: DuckDB in-memory (development) **OR** DuckDB on-disk (production, ``backend: duckdb-ssd``). pgvector was removed from the hot tier 2026-09-27 and is now a warm-tier-only backend (see the [Warm Tier](#warm-tier-7-90-days) section below). Redis cache. See ``akosha/storage/hot_store.py`` for the current tier-class deprecation note.
+**Technology**: DuckDB in-memory (development) **OR** DuckDB on-disk (production, ``backend: duckdb-ssd``). pgvector was removed from the hot tier 2026-09-27 and is now a warm-tier-only backend (see the [Warm Tier](#warm-tier-7-90-days) section below). See ``akosha/storage/hot_store.py`` for the current tier-class deprecation note.
 
 **Purpose**: Real-time search, recent analytics
 
@@ -315,7 +315,8 @@ graph LR
 
 **Status**: L1 (in-process DuckDB) is operational. L2 (Redis) is configured via
 `settings/akosha.yaml` (`cache.backend: redis`) but the `layered_cache` wrapper
-module was removed in 2026 hardening.
+module was removed in 2026 hardening, and the rest of the top-level
+`akosha/cache/` package with it — nothing in Akosha reads `cache.backend`.
 
 **Configuration**: `settings/akosha.yaml` `cache.*` keys (`backend`, `host`,
 `port`, `db`, `local_ttl_seconds`, `redis_ttl_seconds`).
@@ -567,7 +568,7 @@ Components delivered:
 - ✅ Time-series analytics (trend, anomaly, correlation)
 - ✅ Knowledge graph with bidirectional BFS
 - ✅ MCP tools expanded (current count: 32–34 in FULL profile)
-- ✅ L1 in-process cache (DuckDB); L2 Redis configured but `layered_cache` wrapper removed
+- ✅ L1 in-process cache (DuckDB); L2 Redis configured but the `akosha/cache/` package is removed
 
 **Coverage**: 76-97% for Phase 2 components
 
