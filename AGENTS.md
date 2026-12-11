@@ -30,7 +30,7 @@
 - `uv run pytest` runs the full suite; `uv run pytest -m "not slow"` is the default fast iteration path.
 - `uv run pytest tests/unit/` and `uv run pytest tests/integration/` split local debugging by test type.
 - `uv run pytest --cov=akosha --cov-report=term-missing` checks coverage while you iterate.
-- `uv run crackerjack lint`, `uv run crackerjack typecheck`, `uv run crackerjack security`, and `uv run crackerjack analyze` cover the standard quality workflow.
+- `uv run python -m crackerjack run` (quality hooks) and `uv run python -m crackerjack run -t` (hooks plus tests) cover the standard quality workflow.
 - `uv run python -m akosha.mcp` is the primary MCP server smoke test.
 
 ## Coding Style & Naming Conventions

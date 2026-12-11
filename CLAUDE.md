@@ -36,23 +36,17 @@ python -c "from akosha.storage import HotStore; print('✅ Akosha ready')"
 # Complete development setup
 uv sync --group dev && \
   pytest -m "not slow" && \
-  crackerjack lint
+  python -m crackerjack run -f
 ```
 
 ### Code Quality & Linting
 
 ```bash
-# Lint and format code
-crackerjack lint
+# Quality checks only (fast + comprehensive hooks)
+python -m crackerjack run
 
-# Type checking
-crackerjack typecheck
-
-# Security scanning
-crackerjack security
-
-# Full quality analysis
-crackerjack analyze
+# Quality checks plus the test suite
+python -m crackerjack run -t
 ```
 
 ### Testing & Development
@@ -377,7 +371,7 @@ The full operator runbook is `docs/ops/OTEL_RETENTION.md`.
 - `docs/ops/OTEL_RETENTION.md` — the retention model, and the sweep trigger
 - `docs/decisions/2026-10-21-otel-producer-migration.md` — how to move a
   producer onto the substrate
-- `docs/CHANGELOG.md` — PR-A5/A6/A8 entries
+- `CHANGELOG.md` — PR-A5/A6/A8 entries
 
 ## Development Guidelines
 
@@ -471,7 +465,7 @@ return all_results[:limit]
 
 ```bash
 # Check backlog size
-curl http://akosha:8682/api/v1/metrics | jq .akosha_backlog_count
+curl http://localhost:8682/metrics | grep akosha_backlog_count
 
 # Scale up pods
 kubectl scale deployment akosha-ingestion --replicas=10
@@ -484,7 +478,7 @@ kubectl scale deployment akosha-ingestion --replicas=10
 curl http://akosha:8682/health
 
 # Check cache hit rate
-curl http://akosha:8682/api/v1/metrics | jq .akosha_cache_hit_rate
+curl http://localhost:8682/metrics | grep akosha_cache_hit_rate
 ```
 
 **Issue**: Memory usage high
@@ -492,9 +486,6 @@ curl http://akosha:8682/api/v1/metrics | jq .akosha_cache_hit_rate
 ```bash
 # Check hot store size
 du -sh /data/akosha/hot
-
-# Trigger manual aging
-python -m akosha.scripts.trigger_aging
 ```
 
 ## Integration with Ecosystem
@@ -545,9 +536,9 @@ await storage.instance.upload(bucket="akosha-cold", path="conversations/...", da
 
 | Metric | Target | Measurement |
 |--------|--------|-------------|
-| **Ingestion Throughput** | 1000 uploads/minute | `pytest tests/performance/test_ingestion.py` |
-| **Search Latency (p50)** | \<50ms | `pytest tests/performance/test_search.py` |
-| **Search Latency (p99)** | \<200ms | Same benchmark |
+| **Ingestion Throughput** | 1000 uploads/minute | `pytest tests/performance/test_ingestion_load.py` |
+| **Search Latency (p50)** | \<50ms | No dedicated benchmark ships; measure through the query layer |
+| **Search Latency (p99)** | \<200ms | No dedicated benchmark ships; measure through the query layer |
 | **Hot→Warm Aging** | \<1 hour for 1TB | Aging service benchmark |
 | **Cache Hit Rate** | >50% | Production metrics |
 
@@ -574,26 +565,17 @@ This project uses **Crackerjack** for automated quality checks and AI-powered co
 ### Available Commands
 
 ```bash
-# Run all quality checks
-crackerjack test
+# Quality checks only (fast + comprehensive hooks)
+python -m crackerjack run
 
-# Lint and format code
-crackerjack lint
+# Quality checks plus the test suite
+python -m crackerjack run -t
 
-# Type checking with both mypy and pyright
-crackerjack typecheck
+# Fast hooks only
+python -m crackerjack run -f
 
-# Security scanning with bandit
-crackerjack security
-
-# Full analysis with all tools
-crackerjack analyze
-
-# Check for unused dependencies
-crackerjack check-deps
-
-# Complexity analysis
-crackerjack complexity
+# Comprehensive hooks only
+python -m crackerjack run -c
 ```
 
 ### AI-Powered Auto-Fix
@@ -601,21 +583,18 @@ crackerjack complexity
 Crackerjack can automatically fix many issues:
 
 ```bash
-# Run tests with AI auto-fix enabled
-crackerjack test --ai-fix
+# Quality checks only (fast + comprehensive hooks)
+python -m crackerjack run
 
-# Lint with automatic fixes
-crickerjack lint --ai-fix
-
-# Full quality check with auto-fix
-crackerjack analyze --ai-fix
+# Quality checks plus the test suite
+python -m crackerjack run -t
 ```
 
 ### Quality Tools Configured
 
 - **Ruff**: Fast Python linter and formatter (line-length: 100)
 - **Pytest**: Testing framework with a 90% enforced coverage floor (`--cov-fail-under` in `pyproject.toml`; the 91% claim in the line above is the whole point above the measured 90.99%)
-- **Mypy & Pyright**: Dual type checkers for maximum type safety
+- **Pyright**: Static type checker; the `ty` ratchet is enforced inside the Crackerjack gate
 - **Bandit**: Security vulnerability scanner
 - **Codespell**: Catch common typos
 - **Refurb**: Modernize Python code
@@ -651,32 +630,11 @@ Run before committing:
 
 ```bash
 # Full quality gate (fails on issues)
-crickerjack test && \
-  crickerjack lint && \
-  crickerjack typecheck && \
-  crickerjack security
+python -m crackerjack run -t
 
-# Quick checks for development
-crickerjack lint --fix
+# Fast hooks only
+python -m crackerjack run -f
 ```
-
-### AI Agent Skills
-
-Crackerjack provides 11 specialized AI agents for code improvement:
-
-- **RefactoringAgent**: Simplify complex code
-- **PerformanceAgent**: Optimize bottlenecks
-- **SecurityAgent**: Fix vulnerabilities
-- **TypeAgent**: Resolve type errors
-- **TestAgent**: Generate/improve tests
-- **DocumentationAgent**: Improve docstrings
-- **ErrorHandlingAgent**: Add proper error handling
-- **CodeSmellAgent**: Eliminate code smells
-- **NamingAgent**: Improve naming conventions
-- **DependencyAgent**: Update dependencies
-- **ComplexityAgent**: Reduce complexity
-
-Access these via Crackerjack MCP server (port 8676).
 
 <!-- CRACKERJACK_END -->
 
@@ -685,8 +643,8 @@ Access these via Crackerjack MCP server (port 8676).
 Before writing common primitives (HMAC, token gen, schema validation,
 retries, redaction, HTTP probing, serialization, compression, hashing,
 data transforms), check `oneiric.actions` — catalog lives at
-`oneiric/docs/action-kits.md` in the oneiric project. Discovery hint:
-`mahavishnu/.claude/decisions/promote-oneiric-action-kits.md`.
+`docs/action-kits.md` in the oneiric project. Discovery hint:
+`mahavishnu/docs/decisions/promote-oneiric-action-kits.md`.
 
 ## MCP Backend Wiring Discipline (Bodai-wide)
 
@@ -699,7 +657,7 @@ Every registered tool must have a working data feed exposing
 End-to-end smoke tests in CI must spin up the server and assert non-empty
 responses per tool. Monthly Bodai-wide audit cadence.
 
-Canonical rule: `.claude/decisions/mcp-backend-wiring-discipline.md`
+Canonical rule: `docs/decisions/mcp-backend-wiring-discipline.md` in the mahavishnu repo
 (lives in the mahavishnu repo and is cross-referenced for the ecosystem).
 
 When adding any new MCP tool to this repo:
@@ -715,15 +673,14 @@ The `agent-merge-on-end.py` SessionEnd hook (`.claude/hooks/agent-merge-on-end.p
 runs on every Claude session end. When the active worktree is on a feature
 branch and the merge workflow contract is satisfied, the hook squashes the
 branch into local `main` and clears the worktree. The orchestration module
-(`mahavishnu.core.merge_to_main`) and the `/merge-to-main` slash command
+(`mahavishnu.core.merge_to_main`) and the `mahavishnu_merge_to_main` MCP tool
 live in the mahavishnu repo. See
-`docs/specs/2026-10-03-agent-reviewed-trunk-based-dev.md` for the full
-contract and `.claude/decisions/2026-10-03-trunk-based-agent-review.md`
-for the rationale.
+`docs/decisions/2026-10-03-trunk-based-agent-review.md` in the mahavishnu
+repo for the full contract and the rationale.
 
 **Push governance:** This repo retains user-controlled push. `git push origin main`
 is governed by the user; see
-`/Users/les/Projects/mahavishnu/.claude/decisions/2026-10-03-mainautopush.md`
+`/Users/les/Projects/mahavishnu/docs/decisions/2026-10-03-mainautopush.md`
 for the auto-push pattern that mahavishnu adopted (mahavishnu is the only
 Bodai repo with auto-push; this repo does not). Until the user replicates
 the decision locally, no `git push` is to be performed by automation.
