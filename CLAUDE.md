@@ -594,11 +594,12 @@ python -m crackerjack run -t
 
 - **Ruff**: Fast Python linter and formatter (line-length: 100)
 - **Pytest**: Testing framework with a 90% enforced coverage floor (`--cov-fail-under` in `pyproject.toml`; the 91% claim in the line above is the whole point above the measured 90.99%)
-- **Pyright**: Static type checker; the `ty` ratchet is enforced inside the Crackerjack gate
-- **Bandit**: Security vulnerability scanner
+- **ty**: Type checker, run in the comprehensive stage (diagnostic-count ratchet in `pyproject.toml`)
+- **Semgrep**: Security scanning (comprehensive stage)
+- **betterleaks**: Secrets detection (comprehensive stage; `gitleaks` is the disabled fallback)
 - **Codespell**: Catch common typos
 - **Refurb**: Modernize Python code
-- **Complexipy**: Enforce complexity limits (max: 15)
+- **pyscn**: Complexity analysis (comprehensive stage; `complexipy` is disabled in the gate)
 - **Creosote**: Detect unused dependencies
 
 ### Test Markers
