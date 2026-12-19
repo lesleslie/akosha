@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.1] - 2026-12-19
+
+### Changed
+
+- Chore/remove-dead-cache-package -> main
+- Fix/pgvector-round3 -> main
+- Fix/pgvector-suite-census -> main
+- Fix/pgvector-suite-census -> main
+
+### Fixed
+
+- deps: Hold duckdb to the stable 2.0.x line, and log queries on request
+- storage: Bind the query-log path instead of interpolating it into SQL
+- The SessionEnd hook merges but does not push
+
+### Documentation
+
+- Correct stale Claude Code configuration found by prompt audit
+- Correct what the Crackerjack hooks run
+- deps: Say what the duckdb policy achieves, not just what it prevents
+- deps: Stop the duckdb comment reading as a tool.uv section header
+
+### Internal
+
+- Drop unused quality-tool dependencies and pin mcp-common/oneiric floors
+
 ## [0.29.0] - 2026-11-29
 
 ### Fixed

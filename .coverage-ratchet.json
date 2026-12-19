@@ -1,6 +1,6 @@
 {
-  "baseline": 90.0,
-  "current_minimum": 90.0,
+  "baseline": 91.0,
+  "current_minimum": 91.0,
   "history": [
     {
       "commit": "baseline",
@@ -24,16 +24,23 @@
       "milestones_hit": [
         90
       ]
+    },
+    {
+      "date": "2026-12-19T20:58:44.985213+00:00",
+      "coverage": 91.0,
+      "commit": "current",
+      "milestone": [],
+      "milestones_hit": []
     }
   ],
-  "last_updated": "2026-11-16T19:16:15.621853+00:00",
+  "last_updated": "2026-12-19T20:58:44.984776+00:00",
   "milestones_achieved": [
     89.0,
     90.0
   ],
   "next_milestone": 95,
   "target": 100.0,
-  "generated_at": "2026-11-16T19:16:15.622477+00:00",
+  "generated_at": "2026-12-19T20:58:44.985244+00:00",
   "coverage_data_path": "/Users/les/Projects/akosha/coverage.json",
-  "coverage_data_mtime": 1794856429.6392648
+  "coverage_data_mtime": 1797713694.8783271
 }

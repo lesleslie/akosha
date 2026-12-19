@@ -38,7 +38,7 @@ async def test_audit_action_redacts_secrets() -> None:
             "event": "user.login",
             "details": {
                 "user_id": "u-1",
-                "password": "hunter2",
+                "password": "hunter2",  # betterleaks:allow -- synthetic test input
                 "authorization": "Bearer abc",
                 "api_key": "sk-xxxxx",
                 "safe": "ok",
@@ -67,7 +67,7 @@ async def test_audit_logger_writes_canonical_envelope(tmp_path: Path) -> None:
         result="success",
         details={
             "ip": "10.0.0.1",
-            "password": "leaked-pw",
+            "password": "leaked-pw",  # betterleaks:allow -- synthetic test input
             "metadata": {"token": "tk-1", "note": "fine"},
         },
     )

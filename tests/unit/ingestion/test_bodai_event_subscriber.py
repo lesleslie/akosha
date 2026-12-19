@@ -1125,7 +1125,9 @@ class TestXreadgroupBlockTimeout:
                     )
                 finally:
                     sub._running = False
-                    await asyncio.wait_for(loop_task, timeout=1.0)
+                    # The loop is parked inside xreadgroup for the configured
+                    # block (1234 ms), so waiting 1 s always races the block.
+                    await asyncio.wait_for(loop_task, timeout=2.0)
 
                 # The block parameter was passed through.
                 assert captured, "xreadgroup was never called"
