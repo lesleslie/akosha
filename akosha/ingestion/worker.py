@@ -532,7 +532,7 @@ class IngestionWorker:
         Returns:
             Count of conversations inserted, or None for compatibility callers.
         """
-        from datetime import datetime
+        from datetime import UTC, datetime
 
         from akosha.models import HotRecord
 
@@ -563,7 +563,7 @@ class IngestionWorker:
                     content=content,
                     embedding=conv.get("embedding", [0.0] * 384),
                     timestamp=datetime.fromisoformat(
-                        conv.get("timestamp", datetime.now().isoformat())
+                        conv.get("timestamp", datetime.now(UTC).isoformat())
                     ),
                     metadata={
                         "upload_id": upload_id,

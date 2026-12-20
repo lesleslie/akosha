@@ -10,6 +10,7 @@ are identical to every other Bodai component.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -198,6 +199,12 @@ def require_role(required_role: str) -> Callable[[dict[str, Any]], dict[str, Any
     return dependency
 
 
+def _append_audit_line(log_file: str, line: str) -> None:
+    """Append one JSONL audit line to ``log_file`` off the event loop."""
+    with open(log_file, "a") as f:  # noqa: PTH123
+        f.write(line)
+
+
 class AuditLogger:
     """Audit logger for sensitive operations."""
 
@@ -235,8 +242,11 @@ class AuditLogger:
         )
 
         try:
-            with open(self.log_file, "a") as f:  # noqa: PTH123
-                f.write(json.dumps(audit_entry) + "\n")
+            await asyncio.to_thread(
+                _append_audit_line,
+                self.log_file,
+                json.dumps(audit_entry) + "\n",
+            )
         except Exception as e:
             logger.error(f"Failed to write audit log: {e}")
 

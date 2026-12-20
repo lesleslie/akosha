@@ -581,7 +581,7 @@ class _AsyncClientContext:
     async def __aenter__(self) -> Any:
         return await self._ctx.__aenter__()
 
-    async def __aexit__(self, *args: Any) -> Any:
+    async def __aexit__(self, *args: object) -> Any:
         return await self._ctx.__aexit__(*args)
 
 

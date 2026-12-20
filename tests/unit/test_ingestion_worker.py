@@ -434,6 +434,20 @@ class TestIngestionWorker:
         assert worker.hot_store.search_similar.await_count == 3
 
     @pytest.mark.asyncio
+    async def test_process_conversations_missing_timestamp_defaults_utc(
+        self, worker: IngestionWorker
+    ) -> None:
+        """A conversation without a timestamp is stamped with tz-aware UTC."""
+
+        await worker._process_conversations(
+            "system-test", "upload-test", [{"id": "conv-0", "content": "fresh content"}]
+        )
+
+        worker.hot_store.insert.assert_awaited_once()
+        record = worker.hot_store.insert.await_args.args[0]
+        assert record.timestamp.tzinfo == UTC
+
+    @pytest.mark.asyncio
     async def test_process_upload_missing_db_and_invalid_json(
         self, worker: IngestionWorker
     ) -> None:
