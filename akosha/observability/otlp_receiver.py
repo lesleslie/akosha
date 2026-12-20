@@ -46,7 +46,7 @@ import random
 import time
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from oneiric.core.lifecycle import LifecycleError
 
@@ -124,7 +124,7 @@ class OTLPReceiver:
             "start_time_unix_nano",
         }
     )
-    ENUM_FIELDS = {
+    ENUM_FIELDS: ClassVar[dict[str, set[str]]] = {
         "status_code": {
             "STATUS_CODE_UNSET",
             "STATUS_CODE_OK",
