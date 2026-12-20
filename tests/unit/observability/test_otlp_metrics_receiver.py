@@ -193,6 +193,41 @@ def _histogram(
     )
 
 
+def _exponential_histogram(
+    name: str,
+    *,
+    positive_counts: list[int] | None = None,
+    negative_counts: list[int] | None = None,
+    timestamp: int = TS,
+) -> metrics_pb2.Metric:
+    """An exponential-bucket histogram metric."""
+    positive = positive_counts if positive_counts is not None else [1, 1]
+    negative = negative_counts if negative_counts is not None else []
+    return metrics_pb2.Metric(
+        name=name,
+        exponential_histogram=metrics_pb2.ExponentialHistogram(
+            data_points=[
+                metrics_pb2.ExponentialHistogramDataPoint(
+                    time_unix_nano=timestamp,
+                    count=sum(positive) + sum(negative),
+                    sum=3.0,
+                    scale=0,
+                    zero_count=0,
+                    positive=metrics_pb2.ExponentialHistogramDataPoint.Buckets(
+                        offset=0, bucket_counts=positive
+                    ),
+                    negative=metrics_pb2.ExponentialHistogramDataPoint.Buckets(
+                        offset=0, bucket_counts=negative
+                    ),
+                )
+            ],
+            aggregation_temporality=(
+                metrics_pb2.AggregationTemporality.AGGREGATION_TEMPORALITY_CUMULATIVE
+            ),
+        ),
+    )
+
+
 def _request(
     *resources: metrics_pb2.ResourceMetrics,
 ) -> metrics_service_pb2.ExportMetricsServiceRequest:
@@ -785,6 +820,37 @@ async def test_an_exponential_histogram_is_accepted_and_stored(
     assert row[1] == pytest.approx(3.0)
     assert row[2] == 2
     assert '"scale":0' in row[3]
+
+
+async def test_an_exponential_histogram_with_zero_negative_buckets_is_exposed(
+    receiver: OTLPReceiver,
+) -> None:
+    """An all-zero negative side must not drop the whole family.
+
+    The OTel SDK's ``Buckets`` starts as ``[0]``, so a histogram whose
+    observations are all positive still carries
+    ``negative.bucket_counts=[0]`` on the wire. Treating that as "negative
+    buckets present" dropped every exponential histogram Logfire sends
+    (token usage, cost, time to first chunk).
+    """
+    metric = _exponential_histogram("akosha.exp.positive_probe", negative_counts=[0])
+    result = await receiver._handle_metrics_batch(_request(_resource(metrics=[metric])))
+    assert result["rejected"] == 0
+    assert receiver._prometheus_bridge.dropped_by_reason == {}
+    text = _registry_text()
+    assert 'mahavishnu_akosha_exp_positive_probe_bucket{le="2.0"} 1.0' in text
+    assert 'mahavishnu_akosha_exp_positive_probe_bucket{le="4.0"} 2.0' in text
+    assert "mahavishnu_akosha_exp_positive_probe_count 2.0" in text
+
+
+async def test_an_exponential_histogram_with_negative_observations_is_dropped(
+    receiver: OTLPReceiver,
+) -> None:
+    """A real negative observation has no Prometheus histogram bucket."""
+    metric = _exponential_histogram("akosha.exp.negative_probe", negative_counts=[0, 1])
+    await receiver._handle_metrics_batch(_request(_resource(metrics=[metric])))
+    assert receiver._prometheus_bridge.dropped_by_reason == {"unsupported": 1}
+    assert "mahavishnu_akosha_exp_negative_probe" not in _registry_text()
 
 
 async def test_a_summary_is_accepted_and_stored(receiver: OTLPReceiver) -> None:
