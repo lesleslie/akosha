@@ -781,7 +781,9 @@ async def _local_traces_feed_state(
     local_traces_count = 0
     with suppress(Exception):
         if isinstance(hot_store, HotStore):
-            local_traces_count = len(await hot_store.query_traces(limit=1000))
+            from akosha.storage.conversation_count import count_conversations
+
+            local_traces_count = await count_conversations(hot_store, limit=1000)
     # The retired poller's counters are read only for the LEGACY wire
     # fields below; its running/cycles/errors values are gone, because
     # the feed is sourced from the OTLP receiver now.

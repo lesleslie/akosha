@@ -129,6 +129,16 @@ async def test_uninitialized_store_reads_are_empty_not_errors(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_count_by_task_class_is_bounded(store: HotStore) -> None:
+    """The health feed count stops at its limit instead of scanning all rows."""
+    for i in range(5):
+        _insert(store, f"sp{i}", task_class="mcp_tool_call")
+    q = SpanQuery(store)
+    assert await q.count_by_task_class("mcp_tool_call") == 5
+    assert await q.count_by_task_class("mcp_tool_call", limit=3) == 3
+
+
+@pytest.mark.asyncio
 async def test_search_keyset_pages_without_duplicates_or_gaps(
     store: HotStore,
 ) -> None:
