@@ -313,6 +313,49 @@ async def test_the_rejected_count_travels_back_to_the_producer(
     assert response.partial_success.rejected_data_points == 1
 
 
+# ── HTTP/protobuf twin ───────────────────────────────────────────────────
+
+
+async def test_an_http_metrics_body_is_decoded_into_the_substrate(
+    receiver: OTLPReceiver,
+) -> None:
+    """``/v1/metrics`` parses the same protobuf the gRPC servicer receives.
+
+    An ``http/protobuf`` OTLP producer POSTs a serialized
+    ``ExportMetricsServiceRequest``; the HTTP path has to decode it and run
+    the metric batch path, not answer 404 or drop the points.
+    """
+    request = _request(_resource(metrics=[_sum("akosha.http.ingest.accepted", 4)]))
+    result = await receiver._handle_metrics_http(request.SerializeToString())
+    assert result["received"] == 1
+    assert result["inserted"] == 1
+    assert result["rejected"] == 0
+    assert _stored(receiver, "SELECT metric_name, value_sum FROM metrics_substrate") == [
+        ("akosha.http.ingest.accepted", 4.0)
+    ]
+
+
+async def test_an_undecodable_http_metrics_body_answers_like_an_empty_export(
+    receiver: OTLPReceiver,
+) -> None:
+    """A body that is not OTLP protobuf is a producer bug, not a 4xx.
+
+    It is counted and answered with the empty-export shape instead of a
+    retryable failure, matching ``/v1/traces``.
+    """
+    result = await receiver._handle_metrics_http(b"{not protobuf")
+    assert result == {
+        "received": 0,
+        "inserted": 0,
+        "deduped": 0,
+        "rejected": 0,
+        "exported": 0,
+        "error_message": "",
+    }
+    assert _sample("akosha_otlp_http_body_undecodable_total ") == 1.0
+    assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(0,)]
+
+
 # ── persistence ──────────────────────────────────────────────────────────
 
 

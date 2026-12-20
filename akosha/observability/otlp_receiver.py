@@ -375,7 +375,7 @@ class OTLPReceiver:
         await self._grpc_server.start()
 
     async def _start_http(self) -> None:
-        """Bind the OTLP/HTTP listener on ``/v1/traces``.
+        """Bind the OTLP/HTTP listener on ``/v1/traces`` and ``/v1/metrics``.
 
         uvicorn is driven as a task rather than run with ``server.run()`` so the
         receiver's own ``stop()`` owns the shutdown — a blocking call here would
@@ -396,7 +396,25 @@ class OTLPReceiver:
             # _dlq_rows and the counters instead.
             return Response(status_code=200, content=b"", media_type="application/x-protobuf")
 
-        app = Starlette(routes=[Route("/v1/traces", traces, methods=["POST"])])
+        async def metrics(request: Any) -> Response:
+            body = await request.body()
+            result = await self._handle_metrics_http(body)
+            # OTLP/HTTP success is 200 with an ExportMetricsServiceResponse.
+            # Rejected points ride on partial_success, matching the gRPC
+            # servicer; an empty response serializes to b"".
+            response = _metrics_export_response(result)
+            return Response(
+                status_code=200,
+                content=response.SerializeToString(),
+                media_type="application/x-protobuf",
+            )
+
+        app = Starlette(
+            routes=[
+                Route("/v1/traces", traces, methods=["POST"]),
+                Route("/v1/metrics", metrics, methods=["POST"]),
+            ]
+        )
         self._http_runner = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -621,6 +639,35 @@ class OTLPReceiver:
     # restated here rather than shared, because sharing the code would
     # couple the two paths' futures: a change to the span batch would
     # silently change the metric batch.
+
+    async def _handle_metrics_http(self, body: bytes) -> dict[str, Any]:
+        """Decode an OTLP/HTTP metric protobuf body and run it through the metric batch path.
+
+        The twin of :meth:`_handle_http` for ``/v1/metrics``: an
+        undecodable body returns the same counts-with-zero-rejected shape
+        as an empty export, and the producer's bug is counted rather than
+        answered with 4xx so it does not retry a payload that can never
+        parse.
+        """
+        from opentelemetry.proto.collector.metrics.v1 import (
+            metrics_service_pb2,
+        )
+
+        request = metrics_service_pb2.ExportMetricsServiceRequest()
+        try:
+            request.ParseFromString(body)
+        except Exception:
+            logger.warning("akosha.otlp_metrics.http_body_undecodable bytes=%s", len(body))
+            otlp_metrics.http_body_undecodable_total.inc()
+            return {
+                "received": 0,
+                "inserted": 0,
+                "deduped": 0,
+                "rejected": 0,
+                "exported": 0,
+                "error_message": "",
+            }
+        return await self._handle_metrics_batch(request)
 
     async def _handle_metrics_batch(self, request: Any) -> dict[str, Any]:
         """Validate, persist, and expose every data point in an export.
@@ -1293,6 +1340,34 @@ class _TraceServiceServicer:
         )
 
 
+def _metrics_export_response(result: dict[str, Any]) -> Any:
+    """Build the ``ExportMetricsServiceResponse`` for a metric batch result.
+
+    The counts ride on ``partial_success.rejected_data_points`` rather than
+    the response body because that is the only place the OTLP protobuf
+    carries them, and a producer reading them is the signal that a validation
+    regression is visible from outside the process.
+
+    ``partial_success`` is set ONLY when there is something to report. The
+    OTLP spec says a fully successful export MUST NOT carry it: a producer
+    that learns to expect the field learns to ignore it, and an always-present
+    empty ``partial_success`` is exactly the shape a "the receiver is
+    throwing your data away" message would have if it were always empty. The
+    OTel Python SDK tolerates its absence.
+    """
+    from opentelemetry.proto.collector.metrics.v1 import (
+        metrics_service_pb2,
+    )
+
+    response = metrics_service_pb2.ExportMetricsServiceResponse()
+    rejected = int(result["rejected"])
+    message = str(result.get("error_message") or "")
+    if rejected or message:
+        response.partial_success.rejected_data_points = rejected
+        response.partial_success.error_message = message
+    return response
+
+
 class _MetricsServiceServicer:
     """gRPC servicer bridging MetricsService.Export to ``_handle_metrics_batch``.
 
@@ -1313,32 +1388,9 @@ class _MetricsServiceServicer:
         self._receiver = receiver
 
     async def Export(self, request: Any, _context: Any) -> Any:
-        """Return an ``ExportMetricsServiceResponse``.
-
-        The counts ride on ``partial_success.rejected_data_points`` rather
-        than the response body because that is the only place the OTLP
-        protobuf carries them, and a producer reading them is the signal
-        that a validation regression is visible from outside the process.
-
-        ``partial_success`` is set ONLY when there is something to report.
-        The OTLP spec says a fully successful export MUST NOT carry it: a
-        producer that learns to expect the field learns to ignore it, and
-        an always-present empty ``partial_success`` is exactly the shape a
-        "the receiver is throwing your data away" message would have if it
-        were always empty. The OTel Python SDK tolerates its absence.
-        """
-        from opentelemetry.proto.collector.metrics.v1 import (
-            metrics_service_pb2,
-        )
-
+        """Return an ``ExportMetricsServiceResponse`` carrying any partial-success counts."""
         result = await self._receiver._handle_metrics_batch(request)
-        response = metrics_service_pb2.ExportMetricsServiceResponse()
-        rejected = int(result["rejected"])
-        message = str(result.get("error_message") or "")
-        if rejected or message:
-            response.partial_success.rejected_data_points = rejected
-            response.partial_success.error_message = message
-        return response
+        return _metrics_export_response(result)
 
 
 # ── helpers ──────────────────────────────────────────────────────────────

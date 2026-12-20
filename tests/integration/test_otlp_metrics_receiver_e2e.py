@@ -85,7 +85,7 @@ async def receiver() -> AsyncGenerator[OTLPReceiver]:
     """A receiver bound on a REAL gRPC port, with a real substrate."""
     store = HotStore(database_path=":memory:", embedding_dim=384)
     await store.initialize()
-    rx = OTLPReceiver(store, grpc_port=_free_port(), http_port=0)
+    rx = OTLPReceiver(store, grpc_port=_free_port(), http_port=_free_port())
     await rx.start()
     try:
         yield rx
@@ -267,6 +267,51 @@ async def test_a_real_otel_sdk_export_reaches_the_receiver(
     try:
         rendered = _registry_text()
         assert "e2e_producer_sdk_counter_total" in rendered
+        assert receiver.metrics_received_total >= 1
+    finally:
+        await asyncio.to_thread(provider.shutdown)
+
+
+async def test_a_real_otel_sdk_http_export_reaches_the_receiver(
+    receiver: OTLPReceiver,
+) -> None:
+    """The ``http/protobuf`` OTLP exporter — the path that used to get 404s.
+
+    The HTTP listener only served ``/v1/traces``, so any producer sending
+    metrics over ``http/protobuf`` (Pax's Logfire SDK attaches one to the
+    shared ``OTEL_EXPORTER_OTLP_ENDPOINT``) got 404 Not Found on
+    ``/v1/metrics``. The SDK's own HTTP exporter is the producer that has to
+    work.
+    """
+    from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+    from opentelemetry.sdk.resources import Resource
+
+    for _ in range(50):
+        try:
+            _reader, writer = await asyncio.open_connection("127.0.0.1", receiver._http_port)
+            writer.close()
+            await writer.wait_closed()
+            break
+        except OSError:
+            await asyncio.sleep(0.05)
+
+    exporter = OTLPMetricExporter(
+        endpoint=f"http://127.0.0.1:{receiver._http_port}/v1/metrics",
+        timeout=15,
+    )
+    provider = MeterProvider(
+        metric_readers=[PeriodicExportingMetricReader(exporter, export_interval_millis=60000)],
+        resource=Resource.create({"service.name": "e2e.http"}),
+    )
+    meter = provider.get_meter("e2e.http.producer")
+    counter = meter.create_counter("sdk.http.counter.total")
+    counter.add(3)
+    try:
+        await asyncio.to_thread(provider.force_flush, timeout_millis=15000)
+        rendered = _registry_text()
+        assert "e2e_http_sdk_http_counter_total" in rendered
         assert receiver.metrics_received_total >= 1
     finally:
         await asyncio.to_thread(provider.shutdown)

@@ -91,7 +91,8 @@ http_body_undecodable_total: Counter = Counter(
     name="akosha_otlp_http_body_undecodable_total",
     documentation=(
         "HTTP requests whose body failed protobuf decode. A non-zero rate "
-        "means something is POSTing JSON to /v1/traces, not OTLP protobuf."
+        "means something is POSTing malformed or JSON bodies to /v1/traces "
+        "or /v1/metrics, not OTLP protobuf."
     ),
     registry=_REGISTRY,
 )
