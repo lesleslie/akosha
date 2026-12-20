@@ -645,15 +645,20 @@ class OTLPPrometheusBridge:
         """The explicit bucket boundaries for a histogram point.
 
         Returns ``None`` when the point cannot be represented — an
-        exponential histogram with negative buckets, which a Prometheus
-        histogram cannot express (its bounds would have to start below
-        zero, and ``prometheus_client`` then omits the count and sum
-        samples), or a histogram with no explicit bounds at all.
+        exponential histogram with observations in a negative bucket,
+        which a Prometheus histogram cannot express (its bounds would have
+        to start below zero, and ``prometheus_client`` then omits the
+        count and sum samples), or a histogram with no explicit bounds at
+        all.
         """
         buckets = point.get("buckets_json") or {}
         if point.get("data_type") == "exponential_histogram":
             negative = buckets.get("negative") or {}
-            if negative.get("bucket_counts"):
+            # The OTel SDK's Buckets starts as ``[0]``, so a histogram
+            # whose observations are all positive still carries
+            # ``negative.bucket_counts=[0]`` on the wire. Only a non-zero
+            # count means a value actually fell in a negative bucket.
+            if any(int(count) != 0 for count in (negative.get("bucket_counts") or ())):
                 logger.warning(
                     "akosha.otlp_metrics.negative_buckets_unsupported metric=%s",
                     point.get("metric_name"),
