@@ -1108,7 +1108,7 @@ class OTLPReceiver:
         """Sweep both substrate tables on the §8.1/§8.2 interval.
 
         Two sweeps, one cadence. ``spans_substrate`` ages out on
-        ``retention_days`` (30); ``_dlq_rows`` ages out at a flat 24h because a
+        ``retention_days`` (14); ``_dlq_rows`` ages out at a flat 24h because a
         quarantined row is debugging evidence, not history — by day two the
         operator has either acted on it or not, and the table only ever grows.
 
@@ -1201,7 +1201,7 @@ class OTLPReceiver:
         if deleted is None:
             clean = False
 
-        # Canary rows get a 24h horizon, not the substrate's 30 days.
+        # Canary rows get a 24h horizon, not the substrate's 14 days.
         # At one row per 30 seconds that is 86,400 rows a day, and the
         # substrate is an IN-MEMORY DuckDB with a 1GB limit — on the
         # normal horizon the canary alone would fill it with millions

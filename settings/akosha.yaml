@@ -207,7 +207,7 @@ bodai_tool_invocation_subscriber:
 spans_substrate:
   receiver_grpc_port: 4317
   receiver_http_port: 4318
-  retention_days: 30
+  retention_days: 14
   # PR-A3 ships the lifespan task; PR-A4 lands the sweep body. Until then
   # the task runs and does nothing, and the retention runbook's
   # "sweep never started" alert correctly does not fire.

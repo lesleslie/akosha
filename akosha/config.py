@@ -642,7 +642,7 @@ class SpansSubstrateConfig(BaseModel):
         description="OTLP/HTTP listen port. Owned by the substrate, not Alloy.",
     )
     retention_days: int = Field(
-        default=30,
+        default=14,
         description="Days a span is retained before the §8.1 sweep removes it.",
     )
     retention_sweep_interval_hours: int = Field(

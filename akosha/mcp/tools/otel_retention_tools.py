@@ -44,7 +44,7 @@ def register_otel_retention_tools(app: Any) -> None:
         """Ask the receiver to run a retention sweep now.
 
         The sweep removes rows older than ``spans_substrate.retention_days``
-        (30 by default) from ``spans_substrate``, plus canary rows older
+        (14 by default) from ``spans_substrate``, plus canary rows older
         than 24 hours and ``_dlq_rows`` older than 24 hours.
 
         Use this when the substrate is under pressure — the table is

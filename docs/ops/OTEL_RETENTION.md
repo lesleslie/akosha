@@ -21,7 +21,7 @@ The receiver owns three tables (all DuckDB, DDL owned by oneiric):
 
 | Table | Horizon | What a row is |
 |---|---|---|
-| `spans_substrate` | `spans_substrate.retention_days` (30) | a received span |
+| `spans_substrate` | `spans_substrate.retention_days` (14) | a received span |
 | `spans_substrate` (canary rows) | flat 24h | the receiver's own liveness marker |
 | `_dlq_rows` | flat 24h | a span the validator rejected |
 
@@ -32,7 +32,7 @@ so the worst-case wait for space to be reclaimed is six hours.
 **The substrate is IN-MEMORY** (`HotStore(database_path=":memory:")`) with a
 1GB limit. A restart does not lose the rows, but a pod that OOMs does.
 Rows are liveness evidence, not history, which is why the canary and the
-DLQ get a flat 24h rather than the 30-day horizon.
+DLQ get a flat 24h rather than the 14-day horizon.
 
 ## The cardinal rule
 
