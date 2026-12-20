@@ -18,7 +18,7 @@ dependencies = [
     # pre-releases: see the `duckdb` entry in the uv tool settings below for
     # why.
     "duckdb>=2.0.1,<2.1",
-    "oneiric>=0.33",
+    "oneiric>=0.42.1",
     "typer>=0.12.0",  # CLI framework
     "uvicorn[standard]>=0.30.0",
     "redis>=5.0.0",

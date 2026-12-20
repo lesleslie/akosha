@@ -303,7 +303,7 @@ requires-dist = [
     { name = "httpx2", specifier = ">=0.28.1" },
     { name = "mcp-common", specifier = ">=0.36.0" },
     { name = "numpy", specifier = ">=2.0.0" },
-    { name = "oneiric", specifier = ">=0.33" },
+    { name = "oneiric", specifier = ">=0.42.1" },
     { name = "opentelemetry-api", specifier = ">=1.0.0" },
     { name = "opentelemetry-exporter-otlp", specifier = ">=1.0.0" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", specifier = ">=1.27" },
@@ -2964,7 +2964,7 @@ wheels = [
 
 [[package]]
 name = "oneiric"
-version = "0.42.0"
+version = "0.42.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aioboto3" },
@@ -2988,9 +2988,9 @@ dependencies = [
     { name = "typer" },
     { name = "watchfiles" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a6/ff/21bc75f48a8c07abbc0397fefe0b42af6357688bec80e3550052cc098571/oneiric-0.42.0.tar.gz", hash = "sha256:1cc40b4873d32e724d54ad8497dcc5758efeec94993a2205e213142fabeba0a5", size = 1420638, upload-time = "2026-12-19T20:11:13.504Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6a/2d/d2e4b5649010632290ee0b9a5e0e3d94b21c7c5b6a266675768118cfef2e/oneiric-0.42.1.tar.gz", hash = "sha256:eda490f234ec1d9950e22e30b5162504688f7278384cfbfe587f931ff2689afc", size = 1421852, upload-time = "2026-12-20T05:15:50.393Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/10/6f2a55a2458956fb67350c96761b4cf8e67af3ddd115632d34e8645b220b/oneiric-0.42.0-py3-none-any.whl", hash = "sha256:b11759235bf22ceaa52592496f2ad428c27183b503c911fd89c7da3bfe27cd7c", size = 562480, upload-time = "2026-12-19T20:11:11.803Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/fb/e35761ae4685c1a68978bda94aa65858276ac75ca712a95bd6e79b641b5a/oneiric-0.42.1-py3-none-any.whl", hash = "sha256:2220be2b671ce4018c673e9408368d4a247d733bb9e0dce33d9cb5c014f4cb8b", size = 563421, upload-time = "2026-12-20T05:15:49.005Z" },
 ]
 
 [[package]]
