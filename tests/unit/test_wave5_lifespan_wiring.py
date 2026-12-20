@@ -99,9 +99,7 @@ def _stub_aging_service(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("akosha.storage.create_warm_store", lambda **_kw: warm_store)
 
     aging = MagicMock()
-    aging.migrate_hot_to_warm = AsyncMock(
-        return_value=SimpleNamespace(records_migrated=0)
-    )
+    aging.migrate_hot_to_warm = AsyncMock(return_value=SimpleNamespace(records_migrated=0))
     monkeypatch.setattr("akosha.storage.aging.AgingService", lambda **_kw: aging)
 
 
@@ -160,12 +158,12 @@ def lifespan_deps(monkeypatch: pytest.MonkeyPatch):
     otel_receiver.stop = AsyncMock()
     otel_receiver.run_canary_emitter = AsyncMock()
     otel_receiver.run_retention_sweep = AsyncMock()
-    monkeypatch.setattr("akosha.mcp.server.OTLPReceiver", lambda *a, **k: otel_receiver)
+    monkeypatch.setattr("akosha.mcp.server.OTLPReceiver", lambda *_a, **_k: otel_receiver)
 
     monkeypatch.setattr("akosha.mcp.auth.validate_auth_config", lambda: True)
     monkeypatch.setattr(
         "akosha.observability.setup_telemetry",
-        lambda **kwargs: telemetry,
+        lambda **_kwargs: telemetry,
     )
     shutdown_telemetry = MagicMock()
     monkeypatch.setattr("akosha.observability.shutdown_telemetry", shutdown_telemetry)
@@ -177,7 +175,7 @@ def lifespan_deps(monkeypatch: pytest.MonkeyPatch):
         "akosha.processing.analytics.TimeSeriesAnalytics",
         lambda: analytics_service,
     )
-    monkeypatch.setattr("akosha.storage.hot_store.HotStore", lambda database_path: hot_store)
+    monkeypatch.setattr("akosha.storage.hot_store.HotStore", lambda _database_path: hot_store)
     # The lifespan now passes the configured backend + database path, so
     # the factory double has to accept them.
     monkeypatch.setattr(
@@ -586,16 +584,19 @@ async def test_health_probe_surfaces_per_feed_aggregates(
     assert "knowledge_graph_feed" in result
     assert result["knowledge_graph_feed"]["entities_count"] == 0
     assert result["knowledge_graph_feed"]["edges_count"] == 0
-    # Phase 4: kg_refresh has cycled at least once (cycles_total >= 1)
-    # AND ingester_running=True AND entities=0 → WARMING_UP. The
-    # aggregator's verdict (status="warming_up") is correct; ``ok`` is
-    # False because warming_up is not "healthy" per the strict
-    # aggregator contract (operators see ``status`` + ``reason_codes``
-    # for nuance).
-    assert result["knowledge_graph_feed"]["status"] == "warming_up"
-    assert result["knowledge_graph_feed"]["ok"] is False
-    assert result["knowledge_graph_feed"]["cycles_total"] >= 1
+    # The fixture disables the event subscriber, so the graph's source
+    # producer is dead even though kg_refresh is cycling. The contract
+    # key ingester_running is False, so the aggregator maps the empty
+    # feed to FAILED with ingester_not_running -- not WARMING_UP.
     assert result["knowledge_graph_feed"]["refresh_task_running"] is True
+    assert result["knowledge_graph_feed"]["source_producer_running"] is False
+    assert result["knowledge_graph_feed"]["ingester_running"] is False
+    assert result["knowledge_graph_feed"]["status"] == "failed"
+    assert result["knowledge_graph_feed"]["ok"] is False
+    assert result["knowledge_graph_feed"]["healthy"] is False
+    assert result["knowledge_graph_feed"]["cycles_total"] >= 1
+    assert "feed_never_populated" in result["knowledge_graph_feed"]["reason_codes"]
+    assert "ingester_not_running" in result["knowledge_graph_feed"]["reason_codes"]
 
     assert "local_traces_feed" in result
     assert result["local_traces_feed"]["entities_count"] == 0
@@ -610,12 +611,37 @@ async def test_health_probe_surfaces_per_feed_aggregates(
     assert result["local_traces_feed"]["cycles_total"] >= 1
 
     # Top-level aggregate verdict for the route handler. The worst
-    # status is ``degraded`` (from code_graphs's HNSW hardening), even
-    # though kg + local_traces are warming_up — the aggregator's
+    # status is ``failed`` (knowledge_graph_feed's dead source producer),
+    # ahead of code_graphs's degraded HNSW hardening — the aggregator's
     # worst-case roll-up is what the route handler uses for 200/503.
-    assert result["_aggregate"]["status"] == "degraded"
+    assert result["_aggregate"]["status"] == "failed"
     assert result["_aggregate"]["data_feeds_ok"] is False
     assert result["_aggregate"]["halflife_seconds"] == 300
+
+    # Every data feed carries the shared envelope shape: the four
+    # mcp-common counters plus the contract keys healthy and
+    # ingester_running (not only out-of-contract aliases).
+    for feed_name in (
+        "code_graphs_feed",
+        "knowledge_graph_feed",
+        "local_traces_feed",
+        "mcp_tool_call_feed",
+        "aging_feed",
+        "metrics_feed",
+        "skills_signer",
+    ):
+        feed = result[feed_name]
+        for key in (
+            "status",
+            "healthy",
+            "reason_codes",
+            "entities_count",
+            "last_updated_timestamp",
+            "cycles_total",
+            "errors_total",
+            "ingester_running",
+        ):
+            assert key in feed, f"{feed_name} missing {key}"
 
 
 @pytest.mark.asyncio
@@ -642,15 +668,15 @@ async def test_health_route_returns_503_when_any_feed_degraded(
             await _asyncio.sleep(0.01)
         response = await app.routes["/health"]["handler"](None)
     body = json.loads(response.body)
-    # 503 because code_graphs is degraded (HNSW hardening).
+    # 503 because knowledge_graph_feed is failed (dead source producer).
     assert response.status_code == 503
-    assert body["status"] == "degraded"
+    assert body["status"] == "failed"
     assert "checks" in body
     assert "code_graphs_feed" in body["checks"]
     assert "knowledge_graph_feed" in body["checks"]
     assert "local_traces_feed" in body["checks"]
-    # The aggregator's worst-case roll-up is degraded.
-    assert body["checks"]["_aggregate"]["status"] == "degraded"
+    # The aggregator's worst-case roll-up is failed.
+    assert body["checks"]["_aggregate"]["status"] == "failed"
 
 
 @pytest.mark.asyncio

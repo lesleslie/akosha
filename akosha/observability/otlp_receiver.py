@@ -183,6 +183,7 @@ class OTLPReceiver:
         self._grpc_server: Any | None = None
         self._http_runner: Any | None = None
         self._http_task: asyncio.Task[None] | None = None
+        self._running = False
         # Counters the operator reads to tell "receiving" from "receiving
         # nothing new" apart. In-process for PR-A3; the Prometheus exporter
         # that publishes them is PR-A4's job.
@@ -293,6 +294,11 @@ class OTLPReceiver:
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
+    @property
+    def running(self) -> bool:
+        """True while the listeners have started and stop() has not been called."""
+        return self._running
+
     async def start(self) -> None:
         """Bind the OTLP listeners. Raise if the substrate is missing.
 
@@ -327,6 +333,7 @@ class OTLPReceiver:
         # listeners are bound. See ``cycles_total`` in ``__init__`` for why
         # this has to be counted.
         self.cycles_total += 1
+        self._running = True
         logger.info(
             "akosha.otlp_receiver.started grpc_port=%s http_port=%s",
             self._grpc_port,
@@ -409,6 +416,7 @@ class OTLPReceiver:
         still be writing. Either listener may be absent if ``start()`` failed
         partway, so each is guarded rather than assumed.
         """
+        self._running = False
         if self._http_runner is not None:
             self._http_runner.should_exit = True
         if self._http_task is not None:

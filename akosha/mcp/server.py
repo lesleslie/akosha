@@ -176,6 +176,10 @@ if TYPE_CHECKING:
         status: StatusValue
         healthy: bool
         reason_codes: list[ReasonCode]
+        entities_count: int
+        last_updated_timestamp: float | None
+        cycles_total: int
+        errors_total: int
 
     class HealthSnapshot(TypedDict):
         """Top-level roll-up returned by :func:`aggregate_feed_states`."""
@@ -517,6 +521,19 @@ def _epoch_or_none(value: Any) -> float | None:
     return float(value)
 
 
+def _receiver_is_running(receiver: Any) -> bool:
+    """Return the OTLP receiver's own liveness flag.
+
+    Real receivers expose ``running``; test doubles that predate the property
+    are treated as running when present so their existing feed assertions
+    stay meaningful.
+    """
+    if receiver is None:
+        return False
+    running = getattr(receiver, "running", None)
+    return bool(running) if isinstance(running, bool) else True
+
+
 def _count_or_zero(value: Any) -> int:
     """Return ``value`` as a non-negative int, or 0 if it is not a number.
 
@@ -564,7 +581,7 @@ async def _metrics_feed_state(receiver: Any, hot_store: Any) -> HealthFeedState:
             from akosha.storage.metrics_query import count_metrics_points
 
             entities_count = await count_metrics_points(hot_store)
-    running = receiver is not None
+    running = _receiver_is_running(receiver)
     cycles_total = _count_or_zero(getattr(receiver, "metrics_cycles_total", 0))
     errors_total = _count_or_zero(getattr(receiver, "metrics_rejected_total", 0)) + _count_or_zero(
         getattr(receiver, "metrics_insert_failed_total", 0)
@@ -650,7 +667,7 @@ def _otel_receiver_feed() -> _OtelReceiverFeed:
     # IS the thing writing spans_substrate. The legacy values stay
     # above only because the retired wire fields still report them.
     _otel_receiver = get_shared_otel_receiver()
-    receiver_running = _otel_receiver is not None
+    receiver_running = _receiver_is_running(_otel_receiver)
     # The feed's cycle count is the receiver's HEALTH cycle count, not
     # its batch count. The batch count is zero until a producer
     # actually exports, and a feed stuck at cycles_total=0 is
@@ -727,6 +744,14 @@ def _knowledge_graph_feed_state(kg_builder: Any) -> tuple[HealthFeedState, int, 
     kg_entities_count = len(kg_builder.entities) if kg_builder is not None else 0
     kg_edges_count = len(kg_builder.edges) if kg_builder is not None else 0
     kg_running = _kg_refresh_task is not None and not _kg_refresh_task.done()
+    # The graph has two halves that must both be alive: kg_refresh builds
+    # the entities/edges, and the event subscriber is the source producer
+    # that writes the conversations they are built from. Reporting only
+    # kg_running let a dead source producer sit behind WARMING_UP forever;
+    # the contract key is ``ingester_running`` (not the out-of-contract
+    # ``source_producer_running`` wire extra) so the aggregator emits
+    # FAILED/ingester_not_running when either half is gone.
+    ingester_running = kg_running and _event_subscriber_running
     knowledge_graph_state = HealthFeedState(
         entities_count=kg_entities_count,
         # kg_refresh doesn't currently record a per-cycle timestamp;
@@ -736,7 +761,7 @@ def _knowledge_graph_feed_state(kg_builder: Any) -> tuple[HealthFeedState, int, 
         cycles_total=_kg_refresh_cycles,
         errors_total=_kg_refresh_errors,
         last_error_at=_kg_refresh_last_error_at,
-        ingester_running=kg_running,
+        ingester_running=ingester_running,
     )
     return knowledge_graph_state, kg_edges_count, kg_running
 
@@ -2195,16 +2220,20 @@ def create_app(mode: Any | None = None) -> FastMCP:
                 verdict = snap["checks"][name]
                 return {
                     "ok": verdict["healthy"],
+                    "healthy": verdict["healthy"],
                     "status": verdict["status"].value,
                     "reason_codes": [c.value for c in verdict["reason_codes"]],
                     # Plan 2 Phase E2 §6.5 — 4 canonical fields per feed
                     # on the wire (mcp-backend-wiring-discipline.md §3).
                     # Renamed from the legacy ``feed_*`` prefix to match
                     # the canonical contract; pre-1.0 replace, not extend.
-                    "entities_count": state.entities_count,
-                    "last_updated_timestamp": state.last_updated_timestamp,
-                    "cycles_total": state.cycles_total,
-                    "errors_total": state.errors_total,
+                    "entities_count": verdict["entities_count"],
+                    "last_updated_timestamp": verdict["last_updated_timestamp"],
+                    "cycles_total": verdict["cycles_total"],
+                    "errors_total": verdict["errors_total"],
+                    # The contract key the aggregator reads to separate a
+                    # dead producer (FAILED) from a genuinely warming feed.
+                    "ingester_running": state.ingester_running,
                 }
 
             checks["code_graphs_feed"] = _feed_dict("code_graphs_feed", code_graphs_state)

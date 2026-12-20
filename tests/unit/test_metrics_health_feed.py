@@ -170,6 +170,31 @@ async def test_a_healthy_metric_path_is_healthy(
     assert status.value == "healthy", status.value
 
 
+@pytest.mark.asyncio
+async def test_a_stopped_receiver_reports_not_running(
+    started_receiver: OTLPReceiver,
+    store: HotStore,
+) -> None:
+    """A receiver whose listeners stopped is not reported as running."""
+    await started_receiver.stop()
+    state = await _metrics_feed_state(started_receiver, store)
+    assert state.ingester_running is False
+
+
+@pytest.mark.asyncio
+async def test_otel_feed_tracks_receiver_running_state(
+    started_receiver: OTLPReceiver,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The OTel feed's ``running`` comes from the receiver's liveness."""
+    from akosha.mcp import server as server_mod
+
+    monkeypatch.setattr(server_mod, "get_shared_otel_receiver", lambda: started_receiver)
+    assert server_mod._otel_receiver_feed().running is True
+    await started_receiver.stop()
+    assert server_mod._otel_receiver_feed().running is False
+
+
 async def test_a_broken_substrate_degrades_the_feed(
     started_receiver: OTLPReceiver,
     store: HotStore,

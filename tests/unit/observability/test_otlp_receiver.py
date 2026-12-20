@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
@@ -38,6 +39,21 @@ async def store() -> HotStore:
 @pytest.fixture
 def receiver(store: HotStore) -> OTLPReceiver:
     return OTLPReceiver(store, grpc_port=0, http_port=0)
+
+
+@pytest.mark.asyncio
+async def test_running_tracks_start_and_stop(
+    store: HotStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``running`` is False until start() succeeds and False again after stop()."""
+    receiver = OTLPReceiver(store, grpc_port=0, http_port=0)
+    assert receiver.running is False
+    monkeypatch.setattr(receiver, "_start_grpc", AsyncMock())
+    monkeypatch.setattr(receiver, "_start_http", AsyncMock())
+    await receiver.start()
+    assert receiver.running is True
+    await receiver.stop()
+    assert receiver.running is False
 
 
 def _request(
