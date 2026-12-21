@@ -1,6 +1,5 @@
 """Session-Buddy integration tools for Akosha MCP server.
 
-from typing import Any
 This module provides MCP tools for direct HTTP-based memory ingestion from
 Session-Buddy instances. This complements the pull-based IngestionWorker by
 providing a push endpoint for real-time sync.
@@ -12,9 +11,14 @@ Usage:
 
 from __future__ import annotations
 
+import inspect
 import logging
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+
+from akosha.processing.embedding_dim import resolve_embedding_dim
+from akosha.storage.aging import TASK_CLASS_SESSION_MEMORY
 
 if TYPE_CHECKING:
     from akosha.mcp.tools.tool_registry import FastMCPToolRegistry
@@ -22,24 +26,129 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Lineage fields Session-Buddy sends with a memory payload. Carrying them
+#: through unchanged keeps provenance on pushed rows.
+_MEMORY_LINEAGE_FIELDS: tuple[str, ...] = (
+    "category",
+    "subcategory",
+    "importance_score",
+    "memory_tier",
+    "source_type",
+    "project",
+    "namespace",
+    "session_id",
+    "user_id",
+    "created_at",
+)
+
+#: DuckDB reports the conversations embedding column as ``FLOAT[<width>]``.
+_SCHEMA_WIDTH_RE = re.compile(r"FLOAT\s*\[\s*(\d+)\s*\]", re.IGNORECASE)
+
 
 def _build_memory_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
-    """Build normalized metadata for stored memories."""
+    """Build normalized metadata for stored memories, preserving lineage."""
     metadata = metadata or {}
     source = metadata.get("source", "unknown")
     original_id = metadata.get("original_id")
     memory_type = metadata.get("type", "session_memory")
     correlation_id = metadata.get("correlation_id")
+    incoming_task_class = metadata.get("task_class")
 
-    built = {
+    built: dict[str, Any] = {
         "source": source,
         "original_id": original_id,
         "type": memory_type,
         "ingestion_method": "http_push",
+        # Memory rows share the ``conversations`` table with span rows;
+        # stamp the memory vocabulary so aging filters and trace queries do
+        # not have to infer the row kind from absent values.
+        "task_class": incoming_task_class
+        if isinstance(incoming_task_class, str) and incoming_task_class
+        else TASK_CLASS_SESSION_MEMORY,
     }
     if correlation_id:
         built["correlation_id"] = correlation_id
+    for field in _MEMORY_LINEAGE_FIELDS:
+        value = metadata.get(field)
+        if value is not None:
+            built[field] = value
     return built
+
+
+def _parse_schema_embedding_width(column_type: object) -> int | None:
+    """Parse a DuckDB ``FLOAT[N]`` column type into its declared width."""
+    if not isinstance(column_type, str):
+        return None
+    match = _SCHEMA_WIDTH_RE.search(column_type)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _live_schema_embedding_dim(hot_store: object) -> int | None:
+    """Return the live schema's embedding width, or ``None`` when unknown.
+
+    DuckDB stores the width in the ``conversations.embedding`` column type,
+    so that is read directly from the live schema rather than compared
+    against a second literal. Stores whose schema is not reachable over a
+    synchronous connection expose the width they were built with; test
+    doubles expose neither and fall back to the embedding contract.
+    """
+    try:
+        conn = getattr(hot_store, "conn", None)
+    except Exception as exc:
+        logger.debug("Unable to read hot store connection: %s", exc)
+        conn = None
+    if conn is not None:
+        execute = getattr(conn, "execute", None)
+        if callable(execute) and not inspect.iscoroutinefunction(execute):
+            try:
+                result = execute(
+                    "SELECT type FROM pragma_table_info('conversations') WHERE name = 'embedding'"
+                )
+                if inspect.isawaitable(result):
+                    awaitable_close = getattr(result, "close", None)
+                    if callable(awaitable_close):
+                        awaitable_close()
+                else:
+                    row = result.fetchone()
+                    if isinstance(row, (tuple, list)) and row:
+                        width = _parse_schema_embedding_width(row[0])
+                        if width is not None:
+                            return width
+            except Exception as exc:
+                logger.debug("Unable to introspect conversations.embedding: %s", exc)
+    for attr in ("_embedding_dim", "_embedding_dimension"):
+        value = getattr(hot_store, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _contract_embedding_dim() -> int:
+    """Resolve the fleet embedding width from the shared contract."""
+    from akosha.processing.embeddings import get_embedding_service
+
+    return resolve_embedding_dim(get_embedding_service())
+
+
+def _expected_embedding_dim(hot_store: object) -> tuple[int, str | None]:
+    """Return ``(expected_width, configuration_error)``.
+
+    The incoming vector must agree with both the embedding contract and the
+    live schema width. When those two disagree no incoming width can satisfy
+    both, so the mismatch is reported as a configuration error.
+    """
+    contract_dim = _contract_embedding_dim()
+    schema_dim = _live_schema_embedding_dim(hot_store)
+    if schema_dim is not None and schema_dim != contract_dim:
+        return contract_dim, (
+            "Embedding dimension configuration mismatch: live hot-store schema "
+            f"expects {schema_dim}-dimensional vectors but the embedding contract "
+            f"resolves to {contract_dim}"
+        )
+    expected = schema_dim if schema_dim is not None else contract_dim
+    return expected, None
 
 
 def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotStore) -> None:
@@ -81,7 +190,8 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
         Args:
             memory_id: Unique identifier for the memory
             text: Text content of the memory
-            embedding: Optional vector embedding (384-dimensional for all-MiniLM-L6-v2)
+            embedding: Optional vector embedding. Its width must match both
+                the fleet embedding contract and the live hot-store schema.
             metadata: Optional metadata including:
                 - source: Source instance URL
                 - original_id: Original memory ID
@@ -133,26 +243,44 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                     "error": "Invalid text: must be non-empty string",
                 }
 
-            # Validate embedding dimensions
-            if embedding is not None:
-                embedding_dim = len(embedding)
-                if embedding_dim != 384:
-                    logger.warning(
-                        f"Unexpected embedding dimension: {embedding_dim} "
-                        f"(expected 384 for all-MiniLM-L6-v2)"
-                    )
-            else:
+            # Validate embedding width against the contract and the live schema.
+            expected_dim, config_error = _expected_embedding_dim(hot_store)
+            if config_error is not None:
+                logger.error("Rejecting memory %s: %s", memory_id, config_error)
+                return {
+                    "status": "failed",
+                    "memory_id": memory_id,
+                    "error": config_error,
+                }
+
+            if embedding is None:
                 # Explicit None check: embedding is required for HotRecord
                 return {
                     "status": "failed",
                     "memory_id": memory_id,
-                    "error": "Embedding is required: must be a 384-dimensional vector",
+                    "error": (
+                        f"Embedding is required: must be a {expected_dim}-dimensional vector"
+                    ),
                 }
 
-            # Extract source from metadata
-            source = metadata.get("source", "unknown") if metadata else "unknown"
-            memory_type = metadata.get("type", "session_memory") if metadata else "session_memory"
+            embedding_dim = len(embedding)
+            if embedding_dim != expected_dim:
+                error = (
+                    f"Invalid embedding dimension: expected {expected_dim}-dimensional "
+                    f"vector, got {embedding_dim}"
+                )
+                logger.warning("Rejecting memory %s: %s", memory_id, error)
+                return {
+                    "status": "failed",
+                    "memory_id": memory_id,
+                    "embedding_dim": embedding_dim,
+                    "error": error,
+                }
+
+            # Extract normalized metadata and provenance.
             normalized_metadata = _build_memory_metadata(metadata)
+            source = normalized_metadata["source"]
+            memory_type = normalized_metadata["type"]
 
             # Insert into hot store
             logger.info(
@@ -166,8 +294,8 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
             from akosha.models import HotRecord
 
             # ``embedding`` is ``list[float] | list[list[float]]`` at the type
-            # level (the latter is unsupported but documented). The 384-dim
-            # length check above matches a flat 384-element vector; cast so
+            # level (the latter is unsupported but documented). The width
+            # check above matches a flat vector of the expected width; cast so
             # HotRecord.embedding (which is typed ``list[float]``) accepts it.
             record = HotRecord(
                 system_id=source,

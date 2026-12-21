@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from akosha.models import WarmRecord
-from akosha.storage.aging import AgingService
+from akosha.storage.aging import (
+    TASK_CLASS_MCP_TOOL_CALL,
+    TASK_CLASS_SESSION_MEMORY,
+    AgingService,
+    estimate_bytes_freed_per_record,
+)
 
 
 class TestAgingService:
@@ -227,14 +232,15 @@ class TestAgingService:
         # Spy on the SQL the aging service composes. We do not assert
         # the result shape (mocked batch migration) — only that the
         # JSON-path filter is appended to the SELECT.
-        await aging_service.migrate_hot_to_warm(cutoff_days=7, task_class="mcp_tool_call")
+        await aging_service.migrate_hot_to_warm(cutoff_days=7, task_class=TASK_CLASS_MCP_TOOL_CALL)
 
         # The first execute() call is the eligible-records SELECT.
         first_call = aging_service.hot_store.conn.execute.call_args_list[0]
         sql = first_call[0][0]
         params = first_call[0][1]
-        assert "metadata->>'task_class' = ?" in sql
-        assert "mcp_tool_call" in params
+        assert "json_extract_string(metadata, '$.task_class') = ?" in sql
+        assert "json_extract_string(metadata, '$.attributes.task_class') = ?" in sql
+        assert params[1:] == [TASK_CLASS_MCP_TOOL_CALL, TASK_CLASS_MCP_TOOL_CALL]
 
     @pytest.mark.asyncio
     async def test_migrate_without_task_class_skips_filter(
@@ -246,3 +252,69 @@ class TestAgingService:
         first_call = aging_service.hot_store.conn.execute.call_args_list[0]
         sql = first_call[0][0]
         assert "task_class" not in sql
+
+    @pytest.mark.asyncio
+    async def test_migrate_filters_by_memory_vocabulary(self, aging_service: AgingService) -> None:
+        """The memory task_class vocabulary is accepted by the aging filter."""
+        await aging_service.migrate_hot_to_warm(cutoff_days=7, task_class=TASK_CLASS_SESSION_MEMORY)
+
+        first_call = aging_service.hot_store.conn.execute.call_args_list[0]
+        params = first_call[0][1]
+        assert params[1:] == [TASK_CLASS_SESSION_MEMORY, TASK_CLASS_SESSION_MEMORY]
+
+
+def test_estimate_bytes_freed_per_record_derives_from_width() -> None:
+    """Byte accounting scales with the embedding width instead of 2500 flat."""
+    assert estimate_bytes_freed_per_record(384) == 2700
+    assert estimate_bytes_freed_per_record(1024) == 4620
+    assert estimate_bytes_freed_per_record(1024) > 2500
+    assert estimate_bytes_freed_per_record(1024) - estimate_bytes_freed_per_record(384) == 3 * (
+        1024 - 384
+    )
+
+
+def test_estimate_bytes_freed_per_record_rejects_negative_width() -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        estimate_bytes_freed_per_record(-1)
+
+
+def _aging_service_with_rows(row_count: int, **kwargs: object) -> AgingService:
+    mock_conn = MagicMock()
+    result = MagicMock()
+    result.fetchall.return_value = [
+        (
+            f"system-{i}",
+            f"conv-{i}",
+            f"Content {i}",
+            [0.1] * 384,
+            datetime.now(UTC) - timedelta(days=10),
+            {"age": "old"},
+            "",
+        )
+        for i in range(row_count)
+    ]
+    mock_conn.execute.return_value = result
+    hot_store = MagicMock()
+    hot_store.conn = mock_conn
+    warm_store = AsyncMock()
+    warm_store.insert_batch = AsyncMock()
+    warm_store.conn = None
+    return AgingService(hot_store=hot_store, warm_store=warm_store, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_migrate_bytes_freed_uses_resolved_width() -> None:
+    service = _aging_service_with_rows(5)
+    with patch("akosha.storage.aging._resolve_embedding_width", return_value=1024):
+        stats = await service.migrate_hot_to_warm(cutoff_days=7)
+
+    assert stats.records_migrated == 5
+    assert stats.bytes_freed == 5 * estimate_bytes_freed_per_record(1024)
+
+
+@pytest.mark.asyncio
+async def test_migrate_bytes_freed_uses_explicit_width() -> None:
+    service = _aging_service_with_rows(5, embedding_dim=768)
+    stats = await service.migrate_hot_to_warm(cutoff_days=7)
+
+    assert stats.bytes_freed == 5 * estimate_bytes_freed_per_record(768)

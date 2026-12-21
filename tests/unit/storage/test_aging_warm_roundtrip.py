@@ -17,11 +17,17 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import pytest
 
+from akosha.mcp.tools.session_buddy_tools import _build_memory_metadata
 from akosha.models import HotRecord
-from akosha.storage.aging import AgingService
+from akosha.storage.aging import (
+    TASK_CLASS_MCP_TOOL_CALL,
+    TASK_CLASS_SESSION_MEMORY,
+    AgingService,
+)
 from akosha.storage.hot_store import HotStore
 from akosha.storage.warm_store import WarmStore
 
@@ -137,6 +143,62 @@ class TestAgingMetadataCoercion:
             assert rows[0]["metadata"] == {}
         finally:
             await warm.close()
+
+
+class TestTaskClassVocabulary:
+    """Aging reads the task_class shapes the two writers actually produce."""
+
+    async def test_memory_and_span_task_classes_are_filtered_apart(self) -> None:
+        hot = HotStore(database_path=":memory:", embedding_dim=4)
+        await hot.initialize()
+        old = datetime.now(UTC) - timedelta(days=10)
+        records = (
+            HotRecord(
+                system_id="session-buddy",
+                conversation_id="mem-1",
+                content="A memory.",
+                embedding=[0.1] * 4,
+                timestamp=old,
+                metadata=_build_memory_metadata(
+                    {"source": "session-buddy", "original_id": "orig-1", "project": "akosha"}
+                ),
+            ),
+            HotRecord(
+                system_id="mahavishnu",
+                conversation_id="span-1",
+                content="A span.",
+                embedding=[0.1] * 4,
+                timestamp=old,
+                metadata={"attributes": {"task_class": TASK_CLASS_MCP_TOOL_CALL}},
+            ),
+            HotRecord(
+                system_id="other",
+                conversation_id="other-1",
+                content="No task class.",
+                embedding=[0.1] * 4,
+                timestamp=old,
+                metadata={},
+            ),
+        )
+        for record in records:
+            await hot.insert(record)
+        service = AgingService(hot_store=hot, warm_store=MagicMock(), embedding_dim=4)
+        try:
+            cutoff = datetime.now(UTC) - timedelta(days=1)
+            memory_rows = await service._get_eligible_records(
+                cutoff, task_class=TASK_CLASS_SESSION_MEMORY
+            )
+            span_rows = await service._get_eligible_records(
+                cutoff, task_class=TASK_CLASS_MCP_TOOL_CALL
+            )
+            all_rows = await service._get_eligible_records(cutoff)
+        finally:
+            await hot.close()
+
+        assert [row["conversation_id"] for row in memory_rows] == ["mem-1"]
+        assert memory_rows[0]["metadata"]["task_class"] == TASK_CLASS_SESSION_MEMORY
+        assert [row["conversation_id"] for row in span_rows] == ["span-1"]
+        assert len(all_rows) == 3
 
 
 @pytest.mark.parametrize("cutoff_days", [1, 7, 30])

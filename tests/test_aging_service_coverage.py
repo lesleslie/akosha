@@ -16,7 +16,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from akosha.storage.aging import AgingService, MigrationStats
+from akosha.storage.aging import (
+    AgingService,
+    MigrationStats,
+    estimate_bytes_freed_per_record,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -584,10 +588,14 @@ class TestMigrateHotToWarmBatch:
 
     @pytest.mark.asyncio
     async def test_batch_bytes_freed(self, batch_svc: AgingService) -> None:
-        with patch("akosha.storage.aging.os.getenv", return_value="true"):
+        expected = estimate_bytes_freed_per_record(384)
+        with (
+            patch("akosha.storage.aging.os.getenv", return_value="true"),
+            patch("akosha.storage.aging._resolve_embedding_width", return_value=384),
+        ):
             stats = await batch_svc.migrate_hot_to_warm(cutoff_days=7)
 
-        assert stats.bytes_freed == 2500  # 1 record * 2500
+        assert stats.bytes_freed == expected
 
     @pytest.mark.asyncio
     async def test_multiple_records_in_one_batch(self) -> None:
@@ -595,11 +603,14 @@ class TestMigrateHotToWarmBatch:
         conn = _setup_conn_with_rows(rows)
         svc = AgingService(_make_hot_store(conn), _make_warm_store())
 
-        with patch("akosha.storage.aging.os.getenv", return_value="true"):
+        with (
+            patch("akosha.storage.aging.os.getenv", return_value="true"),
+            patch("akosha.storage.aging._resolve_embedding_width", return_value=384),
+        ):
             stats = await svc.migrate_hot_to_warm(cutoff_days=7)
 
         assert stats.records_migrated == 3
-        assert stats.bytes_freed == 7500  # 3 * 2500
+        assert stats.bytes_freed == 3 * estimate_bytes_freed_per_record(384)
 
     @pytest.mark.asyncio
     async def test_records_exceeding_batch_size_split(self) -> None:
@@ -776,10 +787,11 @@ class TestMigrateHotToWarmSequential:
         with (
             patch("akosha.storage.aging.os.getenv", return_value="false"),
             patch("akosha.models.WarmRecord", return_value=mock_warm_record),
+            patch("akosha.storage.aging._resolve_embedding_width", return_value=384),
         ):
             stats = await seq_svc.migrate_hot_to_warm(cutoff_days=7)
 
-        assert stats.bytes_freed == 2500
+        assert stats.bytes_freed == estimate_bytes_freed_per_record(384)
 
     @pytest.mark.asyncio
     async def test_sequential_multiple_records(self) -> None:

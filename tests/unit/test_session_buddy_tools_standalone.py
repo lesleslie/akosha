@@ -3,6 +3,8 @@
 Tests HTTP-based memory ingestion from Session-Buddy instances via MCP tools.
 """
 
+from __future__ import annotations
+
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -128,7 +130,13 @@ class TestStoreMemoryLogic:
         test_dims = [256, 384, 768]
 
         for dim in test_dims:
-            with patch("akosha.models.HotRecord") as mock_record_class:
+            with (
+                patch(
+                    "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                    return_value=dim,
+                ),
+                patch("akosha.models.HotRecord") as mock_record_class,
+            ):
                 mock_record = MagicMock()
                 mock_record_class.return_value = mock_record
 

@@ -84,18 +84,24 @@ class TestStoreMemory:
         registry = _make_registry()
         hot_store = AsyncMock()
 
-        with patch("akosha.models.HotRecord", MagicMock):
+        with (
+            patch(
+                "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                return_value=384,
+            ),
+            patch("akosha.models.HotRecord", MagicMock),
+        ):
             register_session_buddy_tools(registry, hot_store)
+            store_func = registry.tools["akosha_store_memory"].decorated
+            result = await store_func(
+                memory_id="mem_1",
+                text="content",
+                embedding=[0.1] * 128,
+            )
 
-        store_func = registry.tools["akosha_store_memory"].decorated
-        result = await store_func(
-            memory_id="mem_1",
-            text="content",
-            embedding=[0.1] * 128,
-        )
-
-        assert result["status"] == "stored"
+        assert result["status"] == "failed"
         assert result["embedding_dim"] == 128
+        assert "expected 384" in result["error"]
 
     @pytest.mark.asyncio
     async def test_store_no_embedding_fails_with_real_model(self):

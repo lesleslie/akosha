@@ -12,12 +12,50 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 
 from akosha.json_utils import coerce_json_object
+from akosha.processing.embedding_dim import resolve_embedding_dim
 
 if TYPE_CHECKING:
     from akosha.storage.hot_store import HotStore
     from akosha.storage.warm_store import WarmStore
 
 logger = logging.getLogger(__name__)
+
+#: ``task_class`` vocabulary for rows in the shared ``conversations`` table.
+#: Span/trace rows carry span task classes (e.g. ``"mcp_tool_call"``); memory
+#: rows pushed by Session-Buddy carry :data:`TASK_CLASS_SESSION_MEMORY`.
+TASK_CLASS_MCP_TOOL_CALL = "mcp_tool_call"
+TASK_CLASS_SESSION_MEMORY = "session_memory"
+
+#: Byte-accounting inputs for :func:`estimate_bytes_freed_per_record`.
+AVG_CONTENT_BYTES = 2 * 1024
+AVG_SUMMARY_BYTES = 500
+FLOAT_EMBEDDING_BYTES_PER_DIM = 4
+INT8_EMBEDDING_BYTES_PER_DIM = 1
+
+
+def estimate_bytes_freed_per_record(embedding_dim: int) -> int:
+    """Estimate bytes freed per hot->warm record at ``embedding_dim``.
+
+    The hot record holds the full content plus a FLOAT embedding; the warm
+    record holds a summary plus an INT8 embedding of the same width. A flat
+    constant was accurate only for the legacy 384-wide schema and
+    under-reported at the fleet width.
+    """
+    if embedding_dim < 0:
+        raise ValueError(f"embedding_dim must be non-negative, got {embedding_dim}")
+    return (
+        AVG_CONTENT_BYTES
+        + FLOAT_EMBEDDING_BYTES_PER_DIM * embedding_dim
+        - INT8_EMBEDDING_BYTES_PER_DIM * embedding_dim
+        - AVG_SUMMARY_BYTES
+    )
+
+
+def _resolve_embedding_width() -> int:
+    """Resolve the active backend's embedding width via the shared contract."""
+    from akosha.processing.embeddings import get_embedding_service
+
+    return resolve_embedding_dim(get_embedding_service())
 
 
 @dataclass
@@ -34,16 +72,34 @@ class MigrationStats:
 class AgingService:
     """Service for migrating data between storage tiers."""
 
-    def __init__(self, hot_store: HotStore, warm_store: WarmStore) -> None:
+    def __init__(
+        self,
+        hot_store: HotStore,
+        warm_store: WarmStore,
+        *,
+        embedding_dim: int | None = None,
+    ) -> None:
         """Initialize aging service.
 
         Args:
             hot_store: Hot store instance (source)
             warm_store: Warm store instance (destination)
+            embedding_dim: Optional explicit embedding width for byte
+                accounting. When omitted, the width is resolved from the
+                active embedding backend via
+                :func:`akosha.processing.embedding_dim.resolve_embedding_dim`.
         """
         self.hot_store = hot_store
         self.warm_store = warm_store
+        self._embedding_dim = embedding_dim
         logger.info("Aging service initialized")
+
+    def _bytes_per_record(self) -> int:
+        """Bytes freed per record at the resolved (or configured) width."""
+        width = (
+            self._embedding_dim if self._embedding_dim is not None else _resolve_embedding_width()
+        )
+        return estimate_bytes_freed_per_record(width)
 
     async def migrate_hot_to_warm(
         self,
@@ -53,7 +109,7 @@ class AgingService:
         """Migrate records from hot to warm tier.
 
         For records older than cutoff_days:
-            1. Compress embedding: FLOAT[384] -> INT8[384]
+            1. Compress embedding: FLOAT[N] -> INT8[N]
             2. Generate 3-sentence summary
             3. Insert into warm store
             4. Verify checksum
@@ -62,9 +118,11 @@ class AgingService:
         Args:
             cutoff_days: Migrate records older than this many days.
             task_class: Optional filter on the metadata JSON ``task_class``
-                field (REQ-FEED-001). When set, only rows whose
-                ``metadata->>'task_class'`` matches are migrated; when
-                ``None``, the migration is unfiltered (backward-compatible).
+                field (REQ-FEED-001). When set, only rows whose top-level
+                ``metadata.task_class`` (memory rows) or nested
+                ``metadata.attributes.task_class`` (span rows) matches are
+                migrated; when ``None``, the migration is unfiltered
+                (backward-compatible).
 
         Returns:
             Migration statistics
@@ -95,12 +153,19 @@ class AgingService:
 
         logger.info(f"Found {total_records} records eligible for migration")
 
+        bytes_per_record = self._bytes_per_record()
+
         # Feature flag for batch migration (default: true)
         use_batch_migration = os.getenv("USE_BATCH_MIGRATION", "true").lower() == "true"
 
         if use_batch_migration:
             # Batch processing: 20-50x faster than sequential
-            return await self._migrate_batch(records_to_migrate, stats, start_time)
+            return await self._migrate_batch(
+                records_to_migrate,
+                stats,
+                start_time,
+                bytes_per_record=bytes_per_record,
+            )
 
         # Sequential processing (legacy, for comparison)
         for idx, hot_record in enumerate(records_to_migrate, 1):
@@ -139,9 +204,9 @@ class AgingService:
 
                 stats.records_migrated += 1
 
-                # Calculate approximate bytes freed
-                # Full content (avg 2KB) + float embedding (1.5KB) - int8 embedding (384B) - summary (500B)
-                stats.bytes_freed += 2500
+                # Approximate bytes freed: full content + FLOAT embedding
+                # minus the warm INT8 embedding and summary, at the resolved width.
+                stats.bytes_freed += bytes_per_record
 
                 # Log progress every 100 records
                 if idx % 100 == 0:
@@ -170,6 +235,7 @@ class AgingService:
         stats: MigrationStats,
         start_time: datetime,
         batch_size: int = 1000,
+        bytes_per_record: int | None = None,
     ) -> MigrationStats:
         """Batch migration with vectorized operations and parallel processing.
 
@@ -183,11 +249,16 @@ class AgingService:
             stats: Migration statistics tracker
             start_time: Migration start time
             batch_size: Records per batch (default: 1000)
+            bytes_per_record: Optional byte-accounting estimate per record.
+                Defaults to the value derived from the resolved width.
 
         Returns:
             Updated migration statistics
         """
         from akosha.models import WarmRecord
+
+        if bytes_per_record is None:
+            bytes_per_record = self._bytes_per_record()
 
         total_records = len(records_to_migrate)
         logger.info(f"Starting batch migration: {total_records} records in batches of {batch_size}")
@@ -243,7 +314,7 @@ class AgingService:
 
                 # Update stats
                 stats.records_migrated += len(batch)
-                stats.bytes_freed += len(batch) * 2500  # Approximate bytes freed
+                stats.bytes_freed += len(batch) * bytes_per_record  # Approximate bytes freed
 
                 # Log progress
                 if batch_end % 5000 == 0 or batch_end == total_records:
@@ -273,9 +344,12 @@ class AgingService:
 
         Args:
             cutoff_date: Cutoff datetime for migration eligibility.
-            task_class: Optional ``metadata->>'task_class'`` JSON-path
-                filter (REQ-FEED-001). When ``None``, no filter is
-                applied (backward-compatible).
+            task_class: Optional ``task_class`` JSON-path filter
+                (REQ-FEED-001). Matches memory rows carrying top-level
+                ``metadata.task_class`` and span rows carrying
+                ``metadata.attributes.task_class`` (the same two shapes
+                ``HotStore.query_traces`` filters on). When ``None``, no
+                filter is applied (backward-compatible).
 
         Returns:
             List of hot records ready for migration
@@ -284,8 +358,11 @@ class AgingService:
             raise RuntimeError("Hot store not initialized")
 
         # Query records older than cutoff date. When task_class is
-        # supplied, narrow to the metadata JSON path so the conversation
-        # and mcp_tool_call streams can be aged at different rates.
+        # supplied, narrow to the metadata JSON paths so the memory and
+        # trace streams can be aged at different rates.
+        # ``json_extract_string`` is used rather than ``->>`` to match
+        # ``HotStore.query_traces`` and avoid DuckDB's JSON-type cast bug
+        # when the predicate is ANDed with other WHERE conditions.
         if task_class:
             sql = """
                 SELECT
@@ -298,10 +375,13 @@ class AgingService:
                     content_hash
                 FROM conversations
                 WHERE timestamp < ?
-                  AND metadata->>'task_class' = ?
+                  AND (
+                      json_extract_string(metadata, '$.task_class') = ?
+                      OR json_extract_string(metadata, '$.attributes.task_class') = ?
+                  )
                 ORDER BY timestamp ASC
             """
-            params: list[Any] = [cutoff_date, task_class]
+            params: list[Any] = [cutoff_date, task_class, task_class]
         else:
             sql = """
                 SELECT
@@ -349,7 +429,7 @@ class AgingService:
         scale factor — :func:`dequantize` needs the scale to invert.
 
         Args:
-            float_embedding: FLOAT[384] embedding
+            float_embedding: FLOAT embedding
 
         Returns:
             INT8 quantized values clipped to ``[-127, 127]``.

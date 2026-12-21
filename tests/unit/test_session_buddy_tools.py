@@ -3,13 +3,53 @@
 Tests HTTP-based memory ingestion from Session-Buddy instances via MCP tools.
 """
 
+from __future__ import annotations
+
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 # akosha_store_memory and akosha_batch_store_memories are nested functions inside
 # register_session_buddy_tools(), so we access them via the registry.
-from akosha.mcp.tools.session_buddy_tools import register_session_buddy_tools
+from akosha.mcp.tools.session_buddy_tools import (
+    _live_schema_embedding_dim,
+    _parse_schema_embedding_width,
+    register_session_buddy_tools,
+)
+from akosha.storage.aging import TASK_CLASS_SESSION_MEMORY
+
+
+def test_parse_schema_embedding_width() -> None:
+    assert _parse_schema_embedding_width("FLOAT[1024]") == 1024
+    assert _parse_schema_embedding_width("VARCHAR") is None
+    assert _parse_schema_embedding_width(None) is None
+
+
+def test_live_schema_embedding_dim_falls_back_to_store_attribute() -> None:
+    store = MagicMock()
+    store.conn = None
+    store._embedding_dimension = 768
+    assert _live_schema_embedding_dim(store) == 768
+
+
+def test_live_schema_embedding_dim_is_none_for_async_mock() -> None:
+    assert _live_schema_embedding_dim(AsyncMock()) is None
+
+
+class _FakeResult:
+    def __init__(self, row):
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _FakeConn:
+    def __init__(self, row):
+        self._row = row
+
+    def execute(self, _sql, _params=None):
+        return _FakeResult(self._row)
 
 
 def _get_registered_tools(registry):
@@ -107,24 +147,188 @@ class TestStoreMemory:
 
     @pytest.mark.asyncio
     async def test_store_memory_wrong_embedding_dim(self, registry_and_store):
-        """Test memory storage with wrong embedding dimension."""
+        """A width that disagrees with the contract is rejected, not stored."""
         _, mock_hot_store, akosha_store_memory = registry_and_store
         mock_hot_store.insert = AsyncMock()
 
-        with patch("akosha.models.HotRecord") as mock_record_class:
-            mock_record = MagicMock()
-            mock_record_class.return_value = mock_record
-
+        with (
+            patch(
+                "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                return_value=384,
+            ),
+            patch("akosha.models.HotRecord") as mock_record_class,
+        ):
             memory_id = "test-wrong-dim"
             text = "Test content"
-            embedding = [0.1] * 256  # Wrong dimension (should be 384)
+            embedding = [0.1] * 256  # Wrong dimension (must be 384)
 
             result = await akosha_store_memory(memory_id=memory_id, text=text, embedding=embedding)
 
-            # Should succeed but warn
-            assert result["status"] == "stored"
-            assert result["memory_id"] == memory_id
-            assert result["embedding_dim"] == 256  # Actual dimension stored
+        assert result["status"] == "failed"
+        assert result["memory_id"] == memory_id
+        assert result["embedding_dim"] == 256
+        assert "expected 384-dimensional vector" in result["error"]
+        assert "got 256" in result["error"]
+        mock_record_class.assert_not_called()
+        mock_hot_store.insert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_store_memory_accepts_contract_width(self, registry_and_store):
+        """The resolved width is accepted, even away from the legacy 384."""
+        _, mock_hot_store, akosha_store_memory = registry_and_store
+        mock_hot_store.insert = AsyncMock()
+
+        with (
+            patch(
+                "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                return_value=1024,
+            ),
+            patch("akosha.models.HotRecord") as mock_record_class,
+        ):
+            mock_record_class.return_value = MagicMock()
+            result = await akosha_store_memory(
+                memory_id="test-1024",
+                text="Test content",
+                embedding=[0.1] * 1024,
+            )
+
+        assert result["status"] == "stored"
+        assert result["embedding_dim"] == 1024
+
+    @pytest.mark.asyncio
+    async def test_store_memory_validates_against_live_schema_width(self, registry_and_store):
+        """The live schema width is read from the column and checked too."""
+        _, mock_hot_store, akosha_store_memory = registry_and_store
+        mock_hot_store.insert = AsyncMock()
+        mock_hot_store.conn = _FakeConn(("FLOAT[768]",))
+        mock_hot_store._embedding_dim = 384
+
+        assert _live_schema_embedding_dim(mock_hot_store) == 768
+
+        with (
+            patch(
+                "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                return_value=768,
+            ),
+            patch("akosha.models.HotRecord") as mock_record_class,
+        ):
+            mock_record_class.return_value = MagicMock()
+            result = await akosha_store_memory(
+                memory_id="test-768",
+                text="Test content",
+                embedding=[0.1] * 768,
+            )
+
+        assert result["status"] == "stored"
+        assert result["embedding_dim"] == 768
+
+    @pytest.mark.asyncio
+    async def test_store_memory_rejects_schema_contract_disagreement(self, registry_and_store):
+        """No incoming width can satisfy a schema/contract disagreement."""
+        _, mock_hot_store, akosha_store_memory = registry_and_store
+        mock_hot_store.insert = AsyncMock()
+        mock_hot_store.conn = _FakeConn(("FLOAT[384]",))
+
+        with (
+            patch(
+                "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                return_value=1024,
+            ),
+            patch("akosha.models.HotRecord") as mock_record_class,
+        ):
+            result = await akosha_store_memory(
+                memory_id="test-mismatch",
+                text="Test content",
+                embedding=[0.1] * 1024,
+            )
+
+        assert result["status"] == "failed"
+        assert "configuration mismatch" in result["error"]
+        assert "384" in result["error"]
+        assert "1024" in result["error"]
+        mock_record_class.assert_not_called()
+        mock_hot_store.insert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_store_memory_preserves_lineage_fields(self, registry_and_store):
+        """The ten Session-Buddy lineage fields survive into the stored metadata."""
+        _, mock_hot_store, akosha_store_memory = registry_and_store
+        mock_hot_store.insert = AsyncMock()
+        lineage = {
+            "category": "context",
+            "subcategory": "coding",
+            "importance_score": 0.75,
+            "memory_tier": "long_term",
+            "source_type": "conversation",
+            "project": "mahavishnu",
+            "namespace": "default",
+            "session_id": "sess-1",
+            "user_id": "user-1",
+            "created_at": "2026-02-08T12:00:00Z",
+        }
+
+        with (
+            patch(
+                "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                return_value=384,
+            ),
+            patch("akosha.models.HotRecord") as mock_record_class,
+        ):
+            mock_record_class.return_value = MagicMock()
+            result = await akosha_store_memory(
+                memory_id="test-lineage",
+                text="Test content",
+                embedding=[0.1] * 384,
+                metadata={"source": "http://localhost:8678", "original_id": "orig-1"} | lineage,
+            )
+
+        assert result["status"] == "stored"
+        stored_metadata = mock_record_class.call_args.kwargs["metadata"]
+        for field, value in lineage.items():
+            assert stored_metadata[field] == value
+        assert stored_metadata["task_class"] == TASK_CLASS_SESSION_MEMORY == "session_memory"
+
+    @pytest.mark.asyncio
+    async def test_store_memory_stamps_memory_task_class(self, registry_and_store):
+        """Metadata-free pushes still carry the memory task_class vocabulary."""
+        _, mock_hot_store, akosha_store_memory = registry_and_store
+        mock_hot_store.insert = AsyncMock()
+
+        with (
+            patch(
+                "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+                return_value=384,
+            ),
+            patch("akosha.models.HotRecord") as mock_record_class,
+        ):
+            mock_record_class.return_value = MagicMock()
+            result = await akosha_store_memory(
+                memory_id="test-vocab",
+                text="Test content",
+                embedding=[0.1] * 384,
+            )
+
+        assert result["status"] == "stored"
+        stored_metadata = mock_record_class.call_args.kwargs["metadata"]
+        assert stored_metadata["task_class"] == TASK_CLASS_SESSION_MEMORY
+        assert "session_id" not in stored_metadata
+
+    @pytest.mark.asyncio
+    async def test_store_memory_none_error_uses_resolved_width(self, registry_and_store):
+        """The missing-embedding error names the resolved width, not 384."""
+        _, _, akosha_store_memory = registry_and_store
+        with patch(
+            "akosha.mcp.tools.session_buddy_tools._contract_embedding_dim",
+            return_value=1024,
+        ):
+            result = await akosha_store_memory(
+                memory_id="test-none",
+                text="Test content",
+                embedding=None,
+            )
+
+        assert result["status"] == "failed"
+        assert "1024-dimensional vector" in result["error"]
 
     @pytest.mark.asyncio
     async def test_store_memory_with_metadata(self, registry_and_store):
