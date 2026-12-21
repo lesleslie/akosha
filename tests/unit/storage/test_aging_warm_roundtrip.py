@@ -39,7 +39,7 @@ OLD_TIMESTAMP = datetime.now(UTC) - timedelta(days=30)
 
 async def _seed_hot_store(record: HotRecord) -> HotStore:
     """Create an in-memory hot store holding one aged record."""
-    hot = HotStore(database_path=":memory:")
+    hot = HotStore(database_path=":memory:", embedding_dim=1024)
     await hot.initialize()
     await hot.insert(record)
     return hot
@@ -51,7 +51,7 @@ def _hot_record() -> HotRecord:
         system_id="sys-1",
         conversation_id="conv-1",
         content="A sentence. Another sentence. A third one.",
-        embedding=[0.1] * 384,
+        embedding=[0.1] * 1024,
         timestamp=OLD_TIMESTAMP,
         metadata={"task_class": "mcp_tool_call", "source": "unit-test"},
     )
@@ -283,7 +283,7 @@ class TestNaiveUtcCutoff:
         still inside its retention window would be aged out early and
         deleted from the hot tier.
         """
-        hot = HotStore(database_path=":memory:")
+        hot = HotStore(database_path=":memory:", embedding_dim=1024)
         await hot.initialize()
         self._pin_session_timezone(hot)
         warm = WarmStore(database_path=tmp_path / "warm.db")
@@ -297,7 +297,7 @@ class TestNaiveUtcCutoff:
                     system_id="sys-1",
                     conversation_id="conv-young",
                     content="Still inside the window.",
-                    embedding=[0.1] * 384,
+                    embedding=[0.1] * 1024,
                     timestamp=now - timedelta(days=6, hours=20),
                     metadata={"task_class": "mcp_tool_call"},
                 )
@@ -308,7 +308,7 @@ class TestNaiveUtcCutoff:
                     system_id="sys-1",
                     conversation_id="conv-old",
                     content="Past the cutoff.",
-                    embedding=[0.1] * 384,
+                    embedding=[0.1] * 1024,
                     timestamp=now - timedelta(days=7, hours=4),
                     metadata={"task_class": "mcp_tool_call"},
                 )

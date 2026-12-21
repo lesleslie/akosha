@@ -28,7 +28,8 @@ win over it.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+
+import pytest
 
 from akosha.storage import (
     WARM_BACKEND_ENV,
@@ -38,9 +39,6 @@ from akosha.storage import (
 )
 
 _TEST_PG_URL = "postgresql://postgres@127.0.0.1:6432/akosha_pgvector"
-
-if TYPE_CHECKING:
-    import pytest
 
 
 class TestApplyWarmEnvOverrides:
@@ -144,9 +142,7 @@ class TestResolveWarmStoreConfig:
         monkeypatch.delenv(WARM_PG_URL_ENV, raising=False)
         settings_dir = tmp_path / "settings"
         settings_dir.mkdir()
-        (settings_dir / "akosha.yaml").write_text(
-            'warm:\n  backend: pgvector\n   pg_url: "x"\n'
-        )
+        (settings_dir / "akosha.yaml").write_text('warm:\n  backend: pgvector\n   pg_url: "x"\n')
         monkeypatch.setattr(storage, "_REPO_ROOT", tmp_path)
 
         resolved = storage.resolve_warm_store_config()
@@ -264,3 +260,99 @@ class TestEffectiveWarmBackend:
         from akosha.storage import effective_warm_backend
 
         assert effective_warm_backend(None) == "disabled"
+
+
+class TestCreateWarmStoreThreadsEmbeddingDimension:
+    """The factory threads the resolved dimension to every warm backend."""
+
+    def test_duckdb_default_resolves_fleet_width(self, tmp_path: Path) -> None:
+        from akosha.storage import create_warm_store
+        from akosha.storage.warm_store import WarmStore
+
+        store = create_warm_store(backend="duckdb-ssd", database_path=tmp_path / "warm.db")
+
+        assert isinstance(store, WarmStore)
+        assert store.embedding_dimension == 1024
+
+    def test_duckdb_explicit_dimension_is_threaded(self, tmp_path: Path) -> None:
+        from akosha.storage import create_warm_store
+        from akosha.storage.warm_store import WarmStore
+
+        store = create_warm_store(
+            backend="duckdb-ssd",
+            database_path=tmp_path / "warm.db",
+            embedding_dimension=768,
+        )
+
+        assert isinstance(store, WarmStore)
+        assert store.embedding_dimension == 768
+
+    def test_duckdb_dimension_alias_is_threaded(self, tmp_path: Path) -> None:
+        from akosha.storage import create_warm_store
+        from akosha.storage.warm_store import WarmStore
+
+        store = create_warm_store(
+            backend="duckdb-ssd",
+            database_path=tmp_path / "warm.db",
+            embedding_dim=512,
+        )
+
+        assert isinstance(store, WarmStore)
+        assert store.embedding_dimension == 512
+
+    def test_pgvector_explicit_dimension_is_threaded(self) -> None:
+        from akosha.storage import create_warm_store
+        from akosha.storage.pgvector_warm_store import PgvectorWarmStore
+
+        store = create_warm_store(
+            backend="pgvector",
+            pg_url=_TEST_PG_URL,
+            embedding_dimension=768,
+        )
+
+        assert isinstance(store, PgvectorWarmStore)
+        assert store._embedding_dimension == 768
+
+    def test_pgvector_fallback_duckdb_threads_dimension(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from akosha.storage import create_warm_store
+        from akosha.storage.warm_store import WarmStore
+
+        monkeypatch.delenv(WARM_PG_URL_ENV, raising=False)
+
+        store = create_warm_store(
+            backend="pgvector",
+            pg_url="",
+            database_path=tmp_path / "warm.db",
+            embedding_dimension=768,
+        )
+
+        assert isinstance(store, WarmStore)
+        assert store.embedding_dimension == 768
+
+    def test_conflicting_dimension_arguments_raise(self) -> None:
+        from akosha.storage import create_warm_store
+
+        with pytest.raises(ValueError, match="disagree"):
+            create_warm_store(embedding_dimension=768, embedding_dim=1024)
+
+    @pytest.mark.parametrize("bad_dim", [0, -1, 1024.0, "1024", True])
+    def test_invalid_dimension_rejected_for_duckdb_and_pgvector(
+        self, tmp_path: Path, bad_dim: object
+    ) -> None:
+        """The factory validates width before either backend sees it."""
+        from akosha.storage import create_warm_store
+
+        with pytest.raises(ValueError, match="positive int"):
+            create_warm_store(
+                backend="duckdb-ssd",
+                database_path=tmp_path / "warm.db",
+                embedding_dimension=bad_dim,  # ty: ignore[invalid-argument-type]
+            )
+        with pytest.raises(ValueError, match="positive int"):
+            create_warm_store(
+                backend="pgvector",
+                pg_url=_TEST_PG_URL,
+                embedding_dimension=bad_dim,  # ty: ignore[invalid-argument-type]
+            )

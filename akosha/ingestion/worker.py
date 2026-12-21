@@ -16,6 +16,7 @@ from akosha.models.schemas import (
     validate_system_id,
     validate_upload_id,
 )
+from akosha.processing.embedding_dim import resolve_embedding_dim
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -59,6 +60,20 @@ class IngestionWorker:
         self.poll_interval_seconds = poll_interval_seconds
         self.max_concurrent_ingests = max_concurrent_ingests
         self._running = False
+
+    def _embedding_width(self) -> int:
+        """Resolve the embedding width expected by the hot store schema.
+
+        Prefer the width baked into the hot store itself so a fallback
+        vector matches the table it is inserted into; fall back to the
+        fleet embedding-dim contract when the store does not expose one
+        (for example a mocked or uninitialized store).
+        """
+        for attr in ("_embedding_dim", "embedding_dimension", "embedding_dim"):
+            value = getattr(self.hot_store, attr, None)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+        return resolve_embedding_dim()
 
     async def run(self, uploads: list[SystemMemoryUpload] | None = None) -> list[Any] | None:
         """Main worker loop with concurrent processing.
@@ -546,9 +561,19 @@ class IngestionWorker:
                 if not content:
                     continue
 
+                embedding = conv.get("embedding")
+                if not embedding:
+                    width = self._embedding_width()
+                    embedding = [0.0] * width
+                    logger.debug(
+                        "Conversation %s has no embedding; using %d-wide zero vector",
+                        conv.get("id", "<unknown>"),
+                        width,
+                    )
+
                 content_hash = self.hot_store._compute_content_hash(content)
                 existing = await self.hot_store.search_similar(
-                    query_embedding=conv.get("embedding", []),
+                    query_embedding=embedding,
                     limit=1,
                     threshold=0.99,
                 )
@@ -561,7 +586,7 @@ class IngestionWorker:
                     system_id=system_id,
                     conversation_id=conv.get("id", f"{upload_id}_{new_count}"),
                     content=content,
-                    embedding=conv.get("embedding", [0.0] * 384),
+                    embedding=embedding,
                     timestamp=datetime.fromisoformat(
                         conv.get("timestamp", datetime.now(UTC).isoformat())
                     ),

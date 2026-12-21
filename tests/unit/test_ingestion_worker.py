@@ -574,3 +574,71 @@ class TestIngestionWorker:
 
         assert worker.max_concurrent_ingests == 100
         assert worker.poll_interval_seconds == 60
+
+
+class TestIngestionWorkerEmbeddingFallback:
+    """Missing embeddings use a zero vector sized to the resolved width."""
+
+    @pytest.fixture
+    def worker(self) -> IngestionWorker:
+        """Create an ingestion worker with a mocked hot store."""
+        hot_store = AsyncMock()
+        hot_store.insert = AsyncMock()
+        hot_store.search_similar = AsyncMock(return_value=[])
+        hot_store._compute_content_hash = lambda content: f"hash:{content}"
+        return IngestionWorker(
+            storage_adapter=AsyncMock(),
+            hot_store=hot_store,
+            max_concurrent_ingests=5,
+            poll_interval_seconds=1,
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_embedding_uses_fleet_width_zero_vector(
+        self, worker: IngestionWorker
+    ) -> None:
+        """A payload without ``embedding`` is inserted, not dropped."""
+        await worker._process_conversations(
+            "system-test",
+            "upload-test",
+            [{"id": "conv-no-embedding", "content": "fresh content"}],
+        )
+
+        worker.hot_store.insert.assert_awaited_once()
+        record = worker.hot_store.insert.await_args.args[0]
+        assert len(record.embedding) == 1024
+        assert all(value == 0.0 for value in record.embedding)
+
+    @pytest.mark.asyncio
+    async def test_empty_embedding_uses_fleet_width_zero_vector(
+        self, worker: IngestionWorker
+    ) -> None:
+        """An empty embedding list falls back to the resolved width too."""
+        await worker._process_conversations(
+            "system-test",
+            "upload-test",
+            [{"id": "conv-empty-embedding", "content": "fresh content", "embedding": []}],
+        )
+
+        worker.hot_store.insert.assert_awaited_once()
+        record = worker.hot_store.insert.await_args.args[0]
+        assert len(record.embedding) == 1024
+        assert all(value == 0.0 for value in record.embedding)
+
+    @pytest.mark.asyncio
+    async def test_fallback_width_uses_hot_store_schema_dim(self, worker: IngestionWorker) -> None:
+        """The hot store's own schema width wins over the default."""
+        worker.hot_store._embedding_dim = 768
+
+        await worker._process_conversations(
+            "system-test",
+            "upload-test",
+            [{"id": "conv-no-embedding", "content": "fresh content"}],
+        )
+
+        worker.hot_store.insert.assert_awaited_once()
+        record = worker.hot_store.insert.await_args.args[0]
+        assert len(record.embedding) == 768
+        assert all(value == 0.0 for value in record.embedding)
+        query_embedding = worker.hot_store.search_similar.await_args.kwargs["query_embedding"]
+        assert len(query_embedding) == 768

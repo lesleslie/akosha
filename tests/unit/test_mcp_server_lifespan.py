@@ -514,7 +514,7 @@ class TestColdExportWiring:
                 WarmRecord(
                     system_id="sys-1",
                     conversation_id="conv-aged",
-                    embedding=[1] * 384,
+                    embedding=[1] * 1024,
                     summary="First sentence. Second sentence.",
                     timestamp=datetime.now(UTC) - timedelta(days=10),
                     metadata={"task_class": "mcp_tool_call"},

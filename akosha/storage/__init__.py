@@ -107,9 +107,9 @@ def create_hot_store(
             passes it through; tests should pass it explicitly.
         embedding_dim: Optional embedding vector dimension to thread
             through to the underlying store. ``None`` lets the store
-            resolve via the embedding-dim contract (defaulting to 384).
-            Pass an explicit ``int`` when the embedding backend's dim is
-            already known (e.g. from ``AkoshaApplication.start``).
+            resolve via the embedding-dim contract. Pass an explicit
+            ``int`` when the embedding backend's dim is already known
+            (e.g. from ``AkoshaApplication.start``).
         database_path: DuckDB database path. Defaults to ``":memory:"``
             so tests and local dev never accidentally write to disk.
 
@@ -307,6 +307,9 @@ def create_warm_store(
     pg_url: str = "",
     shard_count: int | None = None,
     database_path: os.PathLike[str] | None = None,
+    embedding_dimension: int | None = None,
+    *,
+    embedding_dim: int | None = None,
 ) -> WarmStore | PgvectorWarmStore:
     """Create a warm store instance based on the resolved backend.
 
@@ -334,6 +337,12 @@ def create_warm_store(
         database_path: Filesystem path for the DuckDB warm store. ``None``
             resolves to ``akosha.config.config.warm.path``. Ignored when
             ``backend == "pgvector"``.
+        embedding_dimension: Width of the embedding column/collection.
+            ``None`` resolves via the fleet embedding-dim contract (1024),
+            mirroring ``PgvectorWarmStore``. Threaded to both backends so
+            the DuckDB ``INT8[N]`` schema and the pgvector collection
+            agree with the active embedding space.
+        embedding_dim: Keyword alias for ``embedding_dimension``.
 
     Returns:
         ``PgvectorWarmStore`` when ``backend == "pgvector"`` and a pg_url
@@ -342,6 +351,24 @@ def create_warm_store(
         logs a WARNING and falls back to the on-disk ``WarmStore`` —
         fail-soft so a missing config never silently breaks ``start()``.
     """
+
+    if embedding_dim is not None:
+        if embedding_dimension is not None and embedding_dimension != embedding_dim:
+            raise ValueError(
+                "create_warm_store: embedding_dimension and embedding_dim disagree "
+                f"({embedding_dimension} != {embedding_dim})"
+            )
+        embedding_dimension = embedding_dim
+
+    if embedding_dimension is not None and (
+        isinstance(embedding_dimension, bool)
+        or not isinstance(embedding_dimension, int)
+        or embedding_dimension <= 0
+    ):
+        raise ValueError(
+            "create_warm_store: embedding dimension must be a positive int, "
+            f"got {embedding_dimension!r}"
+        )
 
     if backend == "pgvector":
         pg_url = pg_url or os.getenv(WARM_PG_URL_ENV, "")
@@ -353,10 +380,17 @@ def create_warm_store(
                 "%s); falling back to duckdb-ssd",
                 WARM_PG_URL_ENV,
             )
-            return WarmStore(database_path=_coerce_db_path(database_path))
+            return WarmStore(
+                database_path=_coerce_db_path(database_path),
+                embedding_dimension=embedding_dimension,
+            )
         return PgvectorWarmStore(
             pg_url=pg_url,
             shard_count=shard_count,
+            embedding_dimension=embedding_dimension,
         )
 
-    return WarmStore(database_path=_coerce_db_path(database_path))
+    return WarmStore(
+        database_path=_coerce_db_path(database_path),
+        embedding_dimension=embedding_dimension,
+    )

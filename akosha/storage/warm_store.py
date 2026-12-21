@@ -12,6 +12,8 @@ from uuid import uuid7
 import duckdb
 from oneiric.core.ids import is_uuid7
 
+from akosha.processing.embedding_dim import resolve_embedding_dim
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -23,6 +25,9 @@ logger = logging.getLogger(__name__)
 # their existing shape and do not get a parallel ``uuid7_id`` value.
 # The pattern matches the plan: ``^[a-z]+:[a-zA-Z0-9._-]+$``.
 _SLUG_SHAPE = re.compile(r"^[a-z]+:[a-zA-Z0-9._-]+$")
+
+# DuckDB reports fixed-size array columns as e.g. ``BIGINT[1024]``.
+_EMBEDDING_WIDTH_PATTERN = re.compile(r"\[(\d+)\]")
 
 
 def _derive_uuid7_id(conversation_id: str) -> str | None:
@@ -46,41 +51,176 @@ def _derive_uuid7_id(conversation_id: str) -> str | None:
 class WarmStore:
     """Warm store with DuckDB on-disk storage."""
 
-    def __init__(self, database_path: Path) -> None:
+    def __init__(
+        self,
+        database_path: Path,
+        embedding_dimension: int | None = None,
+        *,
+        embedding_dim: int | None = None,
+    ) -> None:
         """Initialize warm store.
 
         Args:
             database_path: Path to DuckDB database file
+            embedding_dimension: Width of the ``INT8[N]`` embedding column.
+                ``None`` resolves via
+                :func:`akosha.processing.embedding_dim.resolve_embedding_dim`
+                (the fleet width contract, 1024), mirroring
+                :class:`~akosha.storage.pgvector_warm_store.PgvectorWarmStore`.
+            embedding_dim: Keyword alias for ``embedding_dimension``.
         """
+        if embedding_dim is not None:
+            if embedding_dimension is not None and embedding_dimension != embedding_dim:
+                raise ValueError(
+                    "WarmStore: embedding_dimension and embedding_dim disagree "
+                    f"({embedding_dimension} != {embedding_dim})"
+                )
+            embedding_dimension = embedding_dim
+        if embedding_dimension is None:
+            embedding_dimension = resolve_embedding_dim()
+        if (
+            isinstance(embedding_dimension, bool)
+            or not isinstance(embedding_dimension, int)
+            or embedding_dimension <= 0
+        ):
+            raise ValueError(
+                f"WarmStore: embedding dimension must be a positive int, got {embedding_dimension!r}"
+            )
+
         self.db_path = database_path
+        self._embedding_dimension: int = embedding_dimension
         self.conn: duckdb.DuckDBPyConnection | None = None
         self._lock = asyncio.Lock()
 
+    @property
+    def embedding_dimension(self) -> int:
+        """Width of the warm ``embedding`` column."""
+        return self._embedding_dimension
+
+    def _validate_embedding_width(self, record: WarmRecord) -> None:
+        """Fail loudly when a record does not fit the schema width."""
+        actual_dim = len(record.embedding)
+        if actual_dim != self._embedding_dimension:
+            raise ValueError(
+                f"WarmStore: embedding dim mismatch "
+                f"(expected {self._embedding_dimension}, got {actual_dim})"
+            )
+
+    @staticmethod
+    def _conversations_ddl(embedding_width: int, *, if_not_exists: bool = True) -> str:
+        """Return the canonical ``conversations`` DDL for ``embedding_width``.
+
+        The ``uuid7_id`` column is the Phase 4 lazy dual-write anchor: new
+        rows that carry a UUID7-shaped conversation_id get the same value in
+        both columns; slug-shaped ids leave it NULL; reserved strings
+        (slugs, watermarks) get a fresh UUID7 sibling. The unique index
+        (NULLs do not conflict in DuckDB) enables index-only lookups once
+        backfill is complete.
+        """
+        clause = "IF NOT EXISTS " if if_not_exists else ""
+        return f"""
+            CREATE TABLE {clause}conversations (
+                system_id VARCHAR,
+                conversation_id VARCHAR PRIMARY KEY,
+                uuid7_id TEXT,
+                embedding INT8[{embedding_width}],
+                summary TEXT,
+                timestamp TIMESTAMP,
+                metadata JSON,
+                uploaded_at TIMESTAMP DEFAULT NOW()
+            )
+        """
+
+    def _embedding_column_type(self) -> str | None:
+        """Return the actual ``conversations.embedding`` column type."""
+        if not self.conn:
+            return None
+        row = self.conn.execute(
+            """
+            SELECT data_type
+            FROM information_schema.columns
+            WHERE table_name = 'conversations' AND column_name = 'embedding'
+            """
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    @staticmethod
+    def _embedding_width_from_type(column_type: str | None) -> int | None:
+        """Extract the fixed array width from a DuckDB column type."""
+        if not column_type:
+            return None
+        match = _EMBEDDING_WIDTH_PATTERN.search(column_type)
+        return int(match.group(1)) if match else None
+
+    def _ensure_embedding_width(self) -> str:
+        """Reconcile an existing table's embedding width with the config.
+
+        After ``CREATE TABLE IF NOT EXISTS``, an existing ``conversations``
+        table can still carry an older array width (e.g. the retired
+        ``BIGINT[384]``). An empty table is rebuilt at the configured width
+        in a transaction; a non-empty table raises a loud ``RuntimeError``
+        with the file, widths and recovery steps, leaving the rows intact.
+        """
+        assert self.conn is not None
+        expected = self._embedding_dimension
+        column_type = self._embedding_column_type()
+        actual = self._embedding_width_from_type(column_type)
+        if actual == expected:
+            return column_type or ""
+
+        count_row = self.conn.execute("SELECT COUNT(*) FROM conversations").fetchone()
+        row_count = int(count_row[0]) if count_row is not None else 0
+        if row_count:
+            message = (
+                f"WarmStore: schema mismatch at {self.db_path}: "
+                f"conversations.embedding is {column_type or 'missing'} "
+                f"(width {actual}), expected width {expected}. "
+                f"The table holds {row_count} rows and was left untouched. "
+                f"Back up {self.db_path}, migrate or recreate the conversations "
+                f"table at width {expected} (or point the warm store at a fresh "
+                "database), then restart."
+            )
+            self.conn.close()
+            self.conn = None
+            raise RuntimeError(message)
+
+        logger.warning(
+            "WarmStore: rebuilding empty conversations table at %s (found %s, expected width %d)",
+            self.db_path,
+            column_type or "missing embedding column",
+            expected,
+        )
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("DROP TABLE conversations")
+            self.conn.execute(self._conversations_ddl(expected, if_not_exists=False))
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        return self._embedding_column_type() or ""
+
     async def initialize(self) -> None:
-        """Initialize database schema."""
+        """Initialize database schema.
+
+        Idempotent: an already-initialized store is a no-op, and an existing
+        ``conversations`` table whose ``embedding`` width differs from the
+        configured width is rebuilt in-place when empty or rejected loudly
+        (without deleting rows) when non-empty.
+        """
         async with self._lock:
+            if self.conn is not None:
+                return
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = duckdb.connect(str(self.db_path))
 
             # Create warm conversations table (compressed embeddings).
-            # The ``uuid7_id`` column is the Phase 4 lazy dual-write anchor:
-            # new rows that carry a UUID7-shaped conversation_id get the
-            # same value in both columns; slug-shaped ids leave it NULL;
-            # Reserved strings (slugs, watermarks) get a fresh UUID7 sibling.
-            # A separate UNIQUE index (NULLs do not conflict in DuckDB)
-            # enables index-only lookups once backfill is complete.
-            self.conn.execute("""
-                CREATE TABLE IF NOT EXISTS conversations (
-                    system_id VARCHAR,
-                    conversation_id VARCHAR PRIMARY KEY,
-                    uuid7_id TEXT,
-                    embedding INT8[384],
-                    summary TEXT,
-                    timestamp TIMESTAMP,
-                    metadata JSON,
-                    uploaded_at TIMESTAMP DEFAULT NOW()
-                )
-            """)
+            self.conn.execute(self._conversations_ddl(self._embedding_dimension))
+
+            # Reconcile the existing column width before adding columns and
+            # indexes, so a rebuilt table is created with the full current
+            # schema and its indexes are recreated below.
+            self._ensure_embedding_width()
 
             # Idempotent column add: existing warm.dbs that predate Phase 4
             # do not have uuid7_id; ALTER TABLE ... ADD COLUMN adds it
@@ -101,7 +241,13 @@ class WarmStore:
                 ON conversations (date_trunc('day', timestamp))
             """)
 
-            logger.info(f"Warm store initialized at {self.db_path}")
+            column_type = self._embedding_column_type() or f"BIGINT[{self._embedding_dimension}]"
+            logger.info(
+                "Warm store initialized at %s (dim=%d, embedding=%s)",
+                self.db_path,
+                self._embedding_dimension,
+                column_type,
+            )
 
     async def insert(self, record: WarmRecord) -> None:
         """Insert conversation into warm store.
@@ -113,6 +259,7 @@ class WarmStore:
             if not self.conn:
                 raise RuntimeError("Warm store not initialized")
 
+            self._validate_embedding_width(record)
             self.conn.execute(
                 """
                 INSERT INTO conversations
@@ -142,6 +289,9 @@ class WarmStore:
 
             if not records:
                 return
+
+            for record in records:
+                self._validate_embedding_width(record)
 
             data = [
                 (
@@ -242,4 +392,5 @@ class WarmStore:
         async with self._lock:
             if self.conn:
                 self.conn.close()
+                self.conn = None
                 logger.info("Warm store closed")

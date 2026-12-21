@@ -48,7 +48,7 @@ def _warm_record(
     return WarmRecord(
         system_id=system_id,
         conversation_id=conversation_id,
-        embedding=[1] * 384,
+        embedding=[1] * 1024,
         summary=summary,
         timestamp=timestamp,
         metadata={"task_class": "mcp_tool_call"},
@@ -454,8 +454,7 @@ class TestResilience:
 
             def poisoned(cutoff: Any) -> list[dict[str, Any]]:
                 return [
-                    {**row, "metadata": {}, "metadata_ok": False}
-                    for row in original_fetch(cutoff)
+                    {**row, "metadata": {}, "metadata_ok": False} for row in original_fetch(cutoff)
                 ]
 
             monkeypatch.setattr(exporter, "_fetch_expired_rows", poisoned)
@@ -465,9 +464,7 @@ class TestResilience:
             assert stats.records_exported == 0
             assert stats.errors == 1
             # Nothing was evicted: the original metadata is still warm.
-            remaining = store.conn.execute(
-                "SELECT conversation_id FROM conversations"
-            ).fetchall()
+            remaining = store.conn.execute("SELECT conversation_id FROM conversations").fetchall()
             assert [r[0] for r in remaining] == ["conv-1"]
         finally:
             await store.close()
@@ -510,7 +507,7 @@ class TestUndecodableMetadataEndToEnd:
                 VALUES ('sys-1', 'conv-array', 'id-array', ?, 'Summary.',
                         ?, '[]'::JSON)
                 """,
-                [[1] * 384, OLD_TIMESTAMP],
+                [[1] * 1024, OLD_TIMESTAMP],
             )
 
             exporter = ColdExporter(warm_store=warm, cold_store=cold_store)
