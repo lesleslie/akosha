@@ -32,7 +32,7 @@ class DummyFastMCP:
 
 @pytest.mark.asyncio
 async def test_register_all_tools_minimal_profile(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Minimal profiles should only load health tooling plus discovery."""
+    """Minimal profiles should only load health tooling."""
     app = DummyFastMCP()
     health = MagicMock()
     akosha = MagicMock()
@@ -52,42 +52,15 @@ async def test_register_all_tools_minimal_profile(monkeypatch: pytest.MonkeyPatc
     assert session_buddy.call_count == 0
     assert pycharm.call_count == 0
 
-    discover_tools = app.registered["discover_tools"]
-    default_result = await discover_tools()
-    result = await discover_tools("session")
-
-    assert default_result["profile"] == "minimal"
-    assert default_result["query"] is None
-    assert default_result["loaded_count"] == 6
-    # Phase 1 added ``akosha_list_skills`` + ``akosha_get_skill`` → 28 tools;
-    # Phase 3/4 added ``akosha_list_agents`` + ``akosha_get_agent`` +
-    # ``akosha_list_ecosystem_skills`` → 31 total. Minimal still only loads
-    # the health group (6 tools), so not_loaded grew from 22 → 25;
-    # read-path R-2 added ``akosha_search_spans`` → 26; R-3 added
-    # ``akosha_spans_summary`` → 27; the retention sweep trigger added
-    # ``akosha_force_retention_sweep`` → 28.
-    assert default_result["not_loaded_count"] == 28
-    # Hint must point operators toward loading more tools (minimal
-    # profile is the most restrictive; the full default is reachable
-    # by unsetting the env var).
-    assert "Minimal profile active" in default_result["hint"]
-    assert "AKOSHA_TOOL_PROFILE=standard" in default_result["hint"]
-    assert result["profile"] == "minimal"
-    assert result["query"] == "session"
-    assert result["loaded_count"] == 0
-    assert result["loaded_tools"] == []
-    assert result["not_loaded_count"] == 2
-    assert result["not_loaded_tools"] == [
-        "akosha_batch_store_memories",
-        "akosha_store_memory",
-    ]
+    # ``discover_tools`` is owned by mcp-common's W0 `_apply_tool_profile`;
+    # Akosha's legacy path must not register a duplicate with a different
+    # schema.
+    assert "discover_tools" not in app.registered
 
 
 @pytest.mark.asyncio
-async def test_register_all_tools_full_profile_and_discovery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Full profiles should load all registered groups and surface them in discovery."""
+async def test_register_all_tools_full_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full profiles should load all registered groups."""
     app = DummyFastMCP()
     health = MagicMock()
     akosha = MagicMock()
@@ -106,31 +79,14 @@ async def test_register_all_tools_full_profile_and_discovery(
     assert akosha.call_count == 1
     assert session_buddy.call_count == 1
     assert pycharm.call_count == 1
-
-    discover_tools = app.registered["discover_tools"]
-    result = await discover_tools("session")
-
-    assert result["profile"] == "full"
-    assert result["query"] == "session"
-    assert result["loaded_count"] == 2
-    assert result["loaded_tools"] == [
-        "akosha_batch_store_memories",
-        "akosha_store_memory",
-    ]
-    assert result["not_loaded_count"] == 0
-    assert result["not_loaded_tools"] == []
-    # Full is the default; the hint must not misleadingly suggest
-    # upgrading to full (the static string "Set AKOSHA_TOOL_PROFILE=full
-    # to enable all tools" was always-wrong regardless of profile).
-    assert "All tool groups loaded" in result["hint"]
-    assert "AKOSHA_TOOL_PROFILE=full" not in result["hint"]
+    assert "discover_tools" not in app.registered
 
 
 @pytest.mark.asyncio
-async def test_discover_tools_hint_for_standard_profile(
+async def test_register_all_tools_standard_profile_omits_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Standard profile hint must point operators to ``full`` (the default)."""
+    """Legacy registration never defines discover_tools; W0 owns it."""
     app = DummyFastMCP()
     monkeypatch.setattr(tools_module, "get_active_profile", lambda: ToolProfile.STANDARD)
     monkeypatch.setattr(tools_module, "register_health_tools_akosha", MagicMock())
@@ -140,15 +96,7 @@ async def test_discover_tools_hint_for_standard_profile(
 
     tools_module.register_all_tools(app, hot_store=object())
 
-    discover_tools = app.registered["discover_tools"]
-    result = await discover_tools()
-
-    assert result["profile"] == "standard"
-    # Standard hint must point toward full (the default) so an operator
-    # who explicitly chose standard can quickly see how to recover the
-    # missing groups without reading the docs.
-    assert "Standard profile active" in result["hint"]
-    assert "AKOSHA_TOOL_PROFILE=full" in result["hint"]
+    assert "discover_tools" not in app.registered
 
 
 def test_get_active_profile_defaults_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:

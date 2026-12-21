@@ -9,7 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from akosha.mcp.server import APP_NAME, APP_VERSION, create_app
+from akosha.mcp.server import (
+    APP_NAME,
+    APP_VERSION,
+    create_app,
+    get_shared_analytics_service,
+)
 from akosha.models import WarmRecord
 from tests._support.dummy_fastmcp import DummyFastMCP, make_fastmcp_factory
 
@@ -45,7 +50,7 @@ def patched_lifespan(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("akosha.mcp.auth.validate_auth_config", lambda: True)
     monkeypatch.setattr(
         "akosha.observability.setup_telemetry",
-        lambda **kwargs: telemetry,
+        lambda **_kwargs: telemetry,
     )
     shutdown_telemetry = MagicMock()
     monkeypatch.setattr("akosha.observability.shutdown_telemetry", shutdown_telemetry)
@@ -60,7 +65,7 @@ def patched_lifespan(monkeypatch: pytest.MonkeyPatch):
         "akosha.processing.knowledge_graph.KnowledgeGraphBuilder",
         lambda: graph_builder,
     )
-    monkeypatch.setattr("akosha.storage.hot_store.HotStore", lambda database_path: hot_store)
+    monkeypatch.setattr("akosha.storage.hot_store.HotStore", lambda _database_path: hot_store)
     # The lifespan now passes the configured backend + database path so
     # the durable DuckDB setting reaches the runtime; the double has to
     # accept them.
@@ -77,7 +82,7 @@ def patched_lifespan(monkeypatch: pytest.MonkeyPatch):
     otel_receiver.stop = AsyncMock()
     otel_receiver.run_canary_emitter = AsyncMock()
     otel_receiver.run_retention_sweep = AsyncMock()
-    monkeypatch.setattr("akosha.mcp.server.OTLPReceiver", lambda *a, **k: otel_receiver)
+    monkeypatch.setattr("akosha.mcp.server.OTLPReceiver", lambda *_a, **_k: otel_receiver)
 
     # Wave 5: skip the CodeGraphIngester and kg_refresh task in tests that
     # aren't designed to exercise them. The ingester would otherwise start
@@ -163,6 +168,10 @@ async def test_create_app_standard_mode_lifespan(
         assert context["mode"] == "standard"
         assert context["embedding_service"] is patched_lifespan["embedding_service"]
         assert context["analytics_service"] is patched_lifespan["analytics_service"]
+        # The initialized lifespan service is published before tool-profile
+        # registration so ``register_akosha_group`` reuses it instead of
+        # constructing a second, never-initialized instance.
+        assert get_shared_analytics_service() is patched_lifespan["analytics_service"]
         assert context["cache_client"] is None
         assert context["cold_storage"] is None
 
@@ -199,6 +208,7 @@ async def test_create_app_standard_mode_lifespan(
     patched_lifespan["hot_store"].initialize.assert_awaited_once()
     patched_lifespan["apply_tool_profile"].assert_awaited_once()
     patched_lifespan["shutdown_telemetry"].assert_called_once()
+    assert get_shared_analytics_service() is None
 
 
 class LiteMode:
@@ -226,6 +236,7 @@ async def test_create_app_lite_mode_and_auth_failure(
     async with app._mcp_server.lifespan(app) as context:
         assert context["mode"] == "lite"
         assert context["analytics_service"] is None
+        assert get_shared_analytics_service() is None
         assert context["cache_client"] == "cache-client"
         assert context["cold_storage"] == "cold-storage"
 
@@ -409,8 +420,8 @@ class TestColdExportWiring:
     @pytest.mark.asyncio
     async def test_the_exporter_is_built_with_the_configured_age_threshold(
         self,
-        fastmcp_factory: DummyFastMCP,
-        patched_lifespan,
+        fastmcp_factory: DummyFastMCP,  # noqa: ARG002 — fixture requested for its side effect
+        patched_lifespan,  # noqa: ARG002 — fixture requested for its side effect
         monkeypatch: pytest.MonkeyPatch,
         tmp_path,
     ) -> None:
@@ -436,8 +447,8 @@ class TestColdExportWiring:
     @pytest.mark.asyncio
     async def test_the_exporter_reads_the_warm_store_the_aging_service_writes_to(
         self,
-        fastmcp_factory: DummyFastMCP,
-        patched_lifespan,
+        fastmcp_factory: DummyFastMCP,  # noqa: ARG002 — fixture requested for its side effect
+        patched_lifespan,  # noqa: ARG002 — fixture requested for its side effect
         monkeypatch: pytest.MonkeyPatch,
         tmp_path,
     ) -> None:
@@ -470,8 +481,8 @@ class TestColdExportWiring:
     @pytest.mark.asyncio
     async def test_the_export_loop_actually_moves_warm_rows_to_the_cold_tier(
         self,
-        fastmcp_factory: DummyFastMCP,
-        patched_lifespan,
+        fastmcp_factory: DummyFastMCP,  # noqa: ARG002 — fixture requested for its side effect
+        patched_lifespan,  # noqa: ARG002 — fixture requested for its side effect
         monkeypatch: pytest.MonkeyPatch,
         tmp_path,
     ) -> None:

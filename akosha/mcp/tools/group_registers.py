@@ -58,7 +58,10 @@ async def register_akosha_group(app: FastMCP) -> None:
     KnowledgeGraphBuilder via ``set_shared_*``, reuse those instances so
     the data the CodeGraphIngester writes and the kg_refresh task
     populates is visible to the tool handlers (they would otherwise read
-    from a different in-memory DuckDB).
+    from a different in-memory DuckDB). The same applies to the initialized
+    ``TimeSeriesAnalytics``: reusing the lifespan-owned instance is what lets
+    the analytics tools see the durable ``metric_points`` rows loaded by
+    ``initialize()``.
     """
     from akosha.mcp.tools.akosha_tools import register_akosha_tools
     from akosha.mcp.tools.tool_registry import FastMCPToolRegistry
@@ -70,7 +73,15 @@ async def register_akosha_group(app: FastMCP) -> None:
     # lifespan has already initialised — same instance as ``server.py``
     # passes through the lifespan context dict.
     embedding_service = get_embedding_service()
-    analytics_service = TimeSeriesAnalytics()
+    # Prefer the lifespan-owned, initialized analytics service. Constructing
+    # a fresh ``TimeSeriesAnalytics()`` here left its cache empty because the
+    # durable SQLite rows are loaded only by ``initialize()``, so the four
+    # analytics tools reported "Insufficient data" against a populated
+    # metrics.db. The fallback preserves direct registration outside the
+    # lifespan (tests) where no shared service has been published.
+    analytics_service = _get_shared_analytics_service()
+    if analytics_service is None:
+        analytics_service = TimeSeriesAnalytics()
     # Wave 5: prefer the lifespan-owned KnowledgeGraphBuilder so the
     # periodic-refresh task populates the same instance the tools read.
     graph_builder = _get_shared_kg_builder() or KnowledgeGraphBuilder()
@@ -341,7 +352,8 @@ def _declared_pairs() -> list[tuple[str, str]]:
         from akosha.config import get_config
 
         raw = get_config().spans_substrate.declared_pairs
-    except Exception:  # pragma: no cover - settings unavailable
+    except Exception as exc:  # pragma: no cover - settings unavailable
+        logger.warning("spans_substrate.declared_pairs unavailable: %s", exc)
         return []
     if not raw:
         return []
@@ -424,6 +436,23 @@ def _get_shared_kg_builder():
 
         return get_shared_kg_builder()
     except Exception:
+        return None
+
+
+def _get_shared_analytics_service():
+    """Return the lifespan-owned initialized TimeSeriesAnalytics, or ``None``.
+
+    Mirrors :func:`_get_shared_kg_builder`. The lifespan loads the durable
+    SQLite metric rows in ``initialize()``; reusing that instance is what makes
+    ``akosha_get_system_metrics`` / ``akosha_analyze_trends`` /
+    ``akosha_detect_anomalies`` / ``akosha_correlate_systems`` see real data.
+    """
+    try:
+        from akosha.mcp.server import get_shared_analytics_service
+
+        return get_shared_analytics_service()
+    except Exception as exc:
+        logger.debug("Shared analytics service lookup failed: %s", exc)
         return None
 
 

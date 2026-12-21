@@ -54,9 +54,7 @@ def _request(
                 resource=resource_pb2.Resource(
                     attributes=[
                         common_pb2.KeyValue(key="service.name", value=_sv("mahavishnu")),
-                        common_pb2.KeyValue(
-                            key="service.namespace", value=_sv("bodai")
-                        ),
+                        common_pb2.KeyValue(key="service.namespace", value=_sv("bodai")),
                     ]
                 ),
                 scope_spans=[
@@ -69,18 +67,10 @@ def _request(
                                 start_time_unix_nano=1_000_000_000,
                                 end_time_unix_nano=2_000_000_000,
                                 attributes=[
-                                    common_pb2.KeyValue(
-                                        key="task_class", value=_sv(task_class)
-                                    ),
-                                    common_pb2.KeyValue(
-                                        key="selector", value=_sv(selector)
-                                    ),
-                                    common_pb2.KeyValue(
-                                        key="outcome", value=_sv(outcome)
-                                    ),
-                                    common_pb2.KeyValue(
-                                        key="duration_ms", value=_sv(duration_ms)
-                                    ),
+                                    common_pb2.KeyValue(key="task_class", value=_sv(task_class)),
+                                    common_pb2.KeyValue(key="selector", value=_sv(selector)),
+                                    common_pb2.KeyValue(key="outcome", value=_sv(outcome)),
+                                    common_pb2.KeyValue(key="duration_ms", value=_sv(duration_ms)),
                                 ],
                             )
                         ]
@@ -158,7 +148,9 @@ async def test_an_error_outcome_shows_up_as_a_failure(store: HotStore) -> None:
         store,
         _request(b"\x01" * 8, task_class="code_generation", selector="least_loaded"),
         _request(
-            b"\x02" * 8, task_class="code_generation", selector="least_loaded",
+            b"\x02" * 8,
+            task_class="code_generation",
+            selector="least_loaded",
             outcome="error",
         ),
     )
@@ -181,7 +173,9 @@ async def test_latency_reaches_the_signal(store: HotStore) -> None:
     await _ingest(
         store,
         _request(
-            b"\x01" * 8, task_class="code_generation", selector="least_loaded",
+            b"\x01" * 8,
+            task_class="code_generation",
+            selector="least_loaded",
             duration_ms="250",
         ),
     )
@@ -299,9 +293,7 @@ def test_a_malformed_entry_is_skipped_not_fatal(
     from akosha.config import SpansSubstrateConfig
 
     class _Cfg:
-        spans_substrate = SpansSubstrateConfig(
-            declared_pairs=["code_generation:least_loaded", bad]
-        )
+        spans_substrate = SpansSubstrateConfig(declared_pairs=["code_generation:least_loaded", bad])
 
     monkeypatch.setattr("akosha.config.get_config", lambda: _Cfg())
     assert gr._declared_pairs() == [("code_generation", "least_loaded")]
@@ -317,6 +309,32 @@ def test_an_unset_inventory_is_empty_not_a_cross_product() -> None:
     from akosha.config import SpansSubstrateConfig
 
     assert SpansSubstrateConfig().declared_pairs == []
+
+
+def test_registration_passes_config_declared_pairs_to_analyzer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The declared inventory comes from config all the way into the analyzer."""
+    from akosha.config import SpansSubstrateConfig
+
+    class _Cfg:
+        spans_substrate = SpansSubstrateConfig(declared_pairs=["code_generation:least_loaded"])
+
+    monkeypatch.setattr("akosha.config.get_config", lambda: _Cfg())
+    monkeypatch.setattr("akosha.mcp.server.get_shared_hot_store", lambda: None)
+
+    captured: dict[str, Any] = {}
+    import akosha.mcp.tools.fitness_tools as ft
+
+    monkeypatch.setattr(ft, "register_fitness_tools", lambda _app: None)
+    monkeypatch.setattr(ft, "init_fitness_analyzer", lambda a: captured.setdefault("a", a))
+
+    class _App:
+        pass
+
+    gr.register_fitness_group(_App())
+
+    assert captured["a"]._declared_pairs == [("code_generation", "least_loaded")]
 
 
 def SpanQueryFor(store: HotStore) -> Any:

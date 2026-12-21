@@ -63,6 +63,20 @@ APP_VERSION: Final[str] = __version__
 #: invisible behind a green health payload.
 FEED_STALL_CYCLES_THRESHOLD: Final[int] = 100
 
+#: Data feeds included in the legacy ``data_feeds_ok`` rollup. Keep in sync
+#: with the feed states handed to ``aggregate_feed_states`` in the health
+#: probe. ``metrics_feed`` is included so a degraded metric substrate cannot
+#: hide behind ``data_feeds_ok: true``.
+AGGREGATED_DATA_FEED_NAMES: Final[tuple[str, ...]] = (
+    "code_graphs_feed",
+    "knowledge_graph_feed",
+    "local_traces_feed",
+    "mcp_tool_call_feed",
+    "aging_feed",
+    "skills_signer",
+    "metrics_feed",
+)
+
 
 def feed_is_stalled(*, cycles_total: int, entities_count: int) -> bool:
     """Whether a feed has cycled repeatedly without ever producing a row.
@@ -353,6 +367,11 @@ async def _compute_health_body_and_status() -> tuple[dict[str, Any], int]:
 # pre-Wave-5 behaviour.
 _shared_hot_store: Any | None = None
 _shared_kg_builder: Any | None = None
+# The lifespan-owned TimeSeriesAnalytics instance. ``register_akosha_group``
+# runs inside ``_apply_tool_profile``; reusing this initialized instance is
+# what lets the four analytics tools see the durable SQLite rows loaded by
+# ``initialize()`` instead of an empty second instance.
+_shared_analytics_service: Any | None = None
 # The lifespan-owned OTLP receiver. Untyped like its two siblings so importing
 # this module never drags in gRPC and the proto descriptors — server.py is
 # imported by every akosha test that touches the MCP surface.
@@ -431,6 +450,25 @@ def get_shared_kg_builder() -> Any | None:
     return _shared_kg_builder
 
 
+def set_shared_analytics_service(service: Any) -> None:
+    """Publish the lifespan-owned TimeSeriesAnalytics so tool groups reuse it.
+
+    A freshly constructed ``TimeSeriesAnalytics`` has an empty cache: the
+    durable ``metric_points`` rows are loaded only by ``initialize()``.
+    Publishing the initialized instance before ``_apply_tool_profile`` keeps
+    ``register_akosha_group`` from creating a second, uninitialized copy.
+
+    Cleared by :func:`clear_shared_services` on lifespan shutdown.
+    """
+    global _shared_analytics_service
+    _shared_analytics_service = service
+
+
+def get_shared_analytics_service() -> Any | None:
+    """Return the lifespan-owned TimeSeriesAnalytics, or ``None`` if unset."""
+    return _shared_analytics_service
+
+
 def set_shared_otel_receiver(receiver: Any) -> None:
     """Publish the lifespan-owned OTLPReceiver.
 
@@ -454,9 +492,10 @@ def get_shared_otel_receiver() -> Any | None:
 
 def clear_shared_services() -> None:
     """Clear all singletons. Called from the lifespan teardown."""
-    global _shared_hot_store, _shared_kg_builder, _shared_otel_receiver
+    global _shared_hot_store, _shared_kg_builder, _shared_analytics_service, _shared_otel_receiver
     _shared_hot_store = None
     _shared_kg_builder = None
+    _shared_analytics_service = None
     _shared_otel_receiver = None
 
 
@@ -547,6 +586,28 @@ def _count_or_zero(value: Any) -> int:
     return max(0, int(value))
 
 
+def _latest_timestamp(*candidates: Any) -> float | None:
+    """Return the newest numeric timestamp among ``candidates``, or ``None``."""
+    values: list[float] = []
+    for candidate in candidates:
+        epoch = _epoch_or_none(candidate)
+        if epoch is not None:
+            values.append(epoch)
+    return max(values) if values else None
+
+
+def _record_feed_read_error(feed_name: str, exc: Exception) -> float:
+    """Log a failed health-feed count and return its timestamp.
+
+    A raised count used to be swallowed by ``suppress(Exception)`` and read as
+    zero entities -- indistinguishable from an empty-but-healthy feed. The
+    returning timestamp is folded into ``last_error_at`` so the aggregator
+    degrades the feed instead.
+    """
+    logger.warning("%s count query failed: %s", feed_name, exc)
+    return time.time()
+
+
 async def _metrics_feed_state(receiver: Any, hot_store: Any) -> HealthFeedState:
     """The metric path's /health feed state, read from live producer state.
 
@@ -576,18 +637,26 @@ async def _metrics_feed_state(receiver: Any, hot_store: Any) -> HealthFeedState:
     from mcp_common.health.feed import HealthFeedState
 
     entities_count = 0
-    with suppress(Exception):
+    read_error_at: float | None = None
+    try:
         if isinstance(hot_store, HotStore):
             from akosha.storage.metrics_query import count_metrics_points
 
             entities_count = await count_metrics_points(hot_store)
+    except Exception as exc:
+        read_error_at = _record_feed_read_error("metrics_feed", exc)
     running = _receiver_is_running(receiver)
     cycles_total = _count_or_zero(getattr(receiver, "metrics_cycles_total", 0))
-    errors_total = _count_or_zero(getattr(receiver, "metrics_rejected_total", 0)) + _count_or_zero(
-        getattr(receiver, "metrics_insert_failed_total", 0)
+    errors_total = (
+        _count_or_zero(getattr(receiver, "metrics_rejected_total", 0))
+        + _count_or_zero(getattr(receiver, "metrics_insert_failed_total", 0))
+        + (1 if read_error_at is not None else 0)
     )
     last_updated = _epoch_or_none(getattr(receiver, "metrics_last_batch_at", None))
-    last_error = _epoch_or_none(getattr(receiver, "metrics_last_error_at", None))
+    last_error = _latest_timestamp(
+        getattr(receiver, "metrics_last_error_at", None),
+        read_error_at,
+    )
     # An unusable substrate is an ONGOING error, not a past one: the feed
     # has to stay degraded for as long as the substrate is broken, even
     # when the last failure was minutes ago and no export has arrived
@@ -595,7 +664,7 @@ async def _metrics_feed_state(receiver: Any, hot_store: Any) -> HealthFeedState:
     # timestamp alone would decay out of the halflife and read as healthy
     # again.
     if receiver is not None and not bool(getattr(receiver, "metrics_substrate_ready", True)):
-        last_error = time.time()
+        last_error = _latest_timestamp(last_error, time.time())
     return HealthFeedState(
         entities_count=entities_count,
         last_updated_timestamp=last_updated,
@@ -700,11 +769,24 @@ async def _code_graphs_feed_state(hot_store: Any) -> tuple[HealthFeedState, bool
     from mcp_common.health.feed import HealthFeedState
 
     code_graphs_count = 0
-    with suppress(Exception):
+    read_error_at: float | None = None
+    try:
         if isinstance(hot_store, HotStore):
             code_graphs_count = len(await hot_store.list_code_graphs(limit=1000))
+    except Exception as exc:
+        read_error_at = _record_feed_read_error("code_graphs_feed", exc)
     code_graphs_running = bool(
         _code_graph_ingester is not None and getattr(_code_graph_ingester, "_running", False)
+    )
+    ingester_errors = (
+        getattr(_code_graph_ingester, "_errors_total", 0) or 0
+        if _code_graph_ingester is not None
+        else 0
+    )
+    ingester_last_error = (
+        getattr(_code_graph_ingester, "_last_error_at", None)
+        if _code_graph_ingester is not None
+        else None
     )
     code_graphs_state = HealthFeedState(
         entities_count=code_graphs_count,
@@ -718,16 +800,8 @@ async def _code_graphs_feed_state(hot_store: Any) -> tuple[HealthFeedState, bool
             if _code_graph_ingester is not None
             else 0
         ),
-        errors_total=(
-            getattr(_code_graph_ingester, "_errors_total", 0) or 0
-            if _code_graph_ingester is not None
-            else 0
-        ),
-        last_error_at=(
-            getattr(_code_graph_ingester, "_last_error_at", None)
-            if _code_graph_ingester is not None
-            else None
-        ),
+        errors_total=ingester_errors + (1 if read_error_at is not None else 0),
+        last_error_at=_latest_timestamp(ingester_last_error, read_error_at),
         ingester_running=code_graphs_running,
     )
     return code_graphs_state, code_graphs_running
@@ -766,6 +840,31 @@ def _knowledge_graph_feed_state(kg_builder: Any) -> tuple[HealthFeedState, int, 
     return knowledge_graph_state, kg_edges_count, kg_running
 
 
+async def _count_spans_substrate(hot_store: HotStore, limit: int = 1000) -> int:
+    """Bounded count over ``spans_substrate`` for the local-traces feed.
+
+    Mirrors :func:`akosha.storage.metrics_query.count_metrics_points`: a
+    bounded count on the request path, returning 0 when the receiver has not
+    created the table yet. Borrows the store's lock and connection rather than
+    opening a second one.
+    """
+    async with hot_store._lock:
+        conn = hot_store.conn
+        if conn is None:
+            return 0
+        exists = conn.execute(
+            "SELECT 1 FROM duckdb_tables() WHERE table_name = ?",
+            ["spans_substrate"],
+        ).fetchone()
+        if not exists:
+            return 0
+        row = conn.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM spans_substrate LIMIT ?)",
+            [limit],
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+
 async def _local_traces_feed_state(
     hot_store: Any,
     kg_running: bool,
@@ -773,17 +872,26 @@ async def _local_traces_feed_state(
 ) -> tuple[HealthFeedState, int]:
     """Build the ``local_traces_feed`` snapshot from live producer state.
 
+    The count covers BOTH tables the feed's ``source`` names:
+    ``conversations`` (via :func:`count_conversations`) and
+    ``spans_substrate`` (via :func:`_count_spans_substrate`).
+
     Returns the snapshot and the trace count (the wire dict exposes
     ``feed_populated`` from the count).
     """
     from mcp_common.health.feed import HealthFeedState
 
     local_traces_count = 0
-    with suppress(Exception):
+    read_error_at: float | None = None
+    try:
         if isinstance(hot_store, HotStore):
             from akosha.storage.conversation_count import count_conversations
 
-            local_traces_count = await count_conversations(hot_store, limit=1000)
+            conversations_count = await count_conversations(hot_store, limit=1000)
+            spans_count = await _count_spans_substrate(hot_store, limit=1000)
+            local_traces_count = conversations_count + spans_count
+    except Exception as exc:
+        read_error_at = _record_feed_read_error("local_traces_feed", exc)
     # The retired poller's counters are read only for the LEGACY wire
     # fields below; its running/cycles/errors values are gone, because
     # the feed is sourced from the OTLP receiver now.
@@ -807,12 +915,14 @@ async def _local_traces_feed_state(
     last_error_candidates = [
         t for t in (_kg_refresh_last_error_at, otel_last_error) if t is not None
     ]
-    local_traces_last_error = max(last_error_candidates) if last_error_candidates else None
+    local_traces_last_error = _latest_timestamp(*last_error_candidates, read_error_at)
     local_traces_state = HealthFeedState(
         entities_count=local_traces_count,
         last_updated_timestamp=local_traces_last_poll,
         cycles_total=_kg_refresh_cycles + receiver.cycles_total,
-        errors_total=_kg_refresh_errors + receiver.errors_total,
+        errors_total=(
+            _kg_refresh_errors + receiver.errors_total + (1 if read_error_at is not None else 0)
+        ),
         last_error_at=local_traces_last_error,
         ingester_running=(kg_running or receiver.running),
     )
@@ -868,7 +978,8 @@ async def _mcp_tool_call_feed_state(
     from mcp_common.health.feed import HealthFeedState
 
     mcp_tool_call_entities_count = 0
-    with suppress(Exception):
+    read_error_at: float | None = None
+    try:
         if isinstance(hot_store, HotStore):
             # PR-A8: count from spans_substrate, where the receiver
             # writes, rather than from conversations, where the
@@ -881,12 +992,14 @@ async def _mcp_tool_call_feed_state(
             mcp_tool_call_entities_count = await SpanQuery(hot_store).count_by_task_class(
                 "mcp_tool_call"
             )
+    except Exception as exc:
+        read_error_at = _record_feed_read_error("mcp_tool_call_feed", exc)
     mcp_tool_call_state = HealthFeedState(
         entities_count=mcp_tool_call_entities_count,
         last_updated_timestamp=receiver.last_batch_at,
         cycles_total=receiver.cycles_total,
-        errors_total=receiver.errors_total,
-        last_error_at=receiver.last_error_at,
+        errors_total=receiver.errors_total + (1 if read_error_at is not None else 0),
+        last_error_at=_latest_timestamp(receiver.last_error_at, read_error_at),
         ingester_running=receiver.running,
     )
     return mcp_tool_call_state, mcp_tool_call_entities_count
@@ -1676,6 +1789,13 @@ def create_app(mode: Any | None = None) -> FastMCP:
         # In lite mode, skip analytics services
         analytics_service = await _lifespan_init_analytics(is_lite_mode, TimeSeriesAnalytics)
 
+        # Publish the initialized analytics service BEFORE ``_apply_tool_profile``
+        # below: ``register_akosha_group`` reuses this instance instead of
+        # constructing a second, never-initialized TimeSeriesAnalytics whose
+        # cache would be empty (the durable metric_points rows are loaded only
+        # by ``initialize()``).
+        set_shared_analytics_service(analytics_service)
+
         # Initialize hot store using factory (Task 1.1a: wire PgvectorHotStore)
         hot_store = await _lifespan_init_hot_store(create_hot_store)
 
@@ -2314,8 +2434,9 @@ def create_app(mode: Any | None = None) -> FastMCP:
             lt_dict["event_subscriber_enabled"] = _event_subscriber_enabled
             lt_dict["operational_mode"] = "lite" if is_lite_mode else "standard"
             lt_dict["source"] = (
-                "hot_store.query_traces (populated via kg_refresh) + "
-                "spans_substrate (populated by the OTLP receiver)"
+                "conversations (count_conversations; hot_store.query_traces, "
+                "populated via kg_refresh) + spans_substrate (populated by the "
+                "OTLP receiver)"
             )
             # The same starvation signature as the knowledge graph: the
             # feed has cycled tens of thousands of times with zero rows
@@ -2378,7 +2499,10 @@ def create_app(mode: Any | None = None) -> FastMCP:
             # cannot answer — a series on /metrics is visible whether or
             # not anything backs it.
             ms_dict = _feed_dict("metrics_feed", metrics_state)
-            ms_dict["source"] = "metrics_substrate (written by the OTLP MetricsService receiver)"
+            ms_dict["source"] = (
+                "metrics_substrate (written by the OTLP MetricsService receiver; "
+                "entities_count is a bounded lower bound at 1000)"
+            )
             ms_dict["otel_receiver_running"] = metrics_state.ingester_running
             ms_dict["substrate_ready"] = bool(
                 getattr(metrics_receiver, "metrics_substrate_ready", True)
@@ -2429,15 +2553,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
             # ``ok`` is True iff every per-feed verdict is healthy.
             # ----------------------------------------------------------
             all_data_feeds_ok = all(
-                snap["checks"][name]["healthy"]
-                for name in (
-                    "code_graphs_feed",
-                    "knowledge_graph_feed",
-                    "local_traces_feed",
-                    "mcp_tool_call_feed",
-                    "aging_feed",
-                    "skills_signer",
-                )
+                snap["checks"][name]["healthy"] for name in AGGREGATED_DATA_FEED_NAMES
             )
             checks["_aggregate"] = {
                 "status": snap["status"].value,
@@ -2534,6 +2650,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
         except Exception as exc:
             logger.warning("OTLPReceiver stop failed: %s", exc)
         set_shared_otel_receiver(None)
+        set_shared_analytics_service(None)
 
         await _lifespan_stop_producers(analytics_service)
 

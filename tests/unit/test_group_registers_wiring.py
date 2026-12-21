@@ -12,9 +12,11 @@ again.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 import pytest
 
@@ -159,3 +161,144 @@ async def test_hot_store_initialize_creates_code_graphs_table() -> None:
     # Should not raise — previously raised RuntimeError or duckdb "table not found".
     result = await store.list_code_graphs(limit=10)
     assert isinstance(result, list)
+
+
+@pytest.mark.asyncio
+async def test_register_akosha_group_reuses_shared_analytics_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The group wrapper must pass the lifespan-owned analytics instance.
+
+    Constructing a fresh ``TimeSeriesAnalytics()`` here skips ``initialize()``,
+    so every analytics tool reads an empty cache even when ``metrics.db`` is
+    populated.
+    """
+    from akosha.mcp import server as server_mod
+
+    app = _DummyFastMCP()
+    shared = MagicMock(name="shared_analytics")
+    embedding_stub = _make_embedding_service_stub()
+    graph_stub = MagicMock()
+
+    monkeypatch.setattr(
+        "akosha.processing.embeddings.get_embedding_service",
+        lambda: embedding_stub,
+    )
+    monkeypatch.setattr(
+        "akosha.processing.analytics.TimeSeriesAnalytics",
+        lambda: pytest.fail("register_akosha_group constructed a second analytics instance"),
+    )
+    monkeypatch.setattr(
+        "akosha.processing.knowledge_graph.KnowledgeGraphBuilder",
+        lambda: graph_stub,
+    )
+    monkeypatch.setattr(
+        "akosha.mcp.tools.group_registers._try_create_hot_store",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "akosha.mcp.tools.group_registers._get_shared_kg_builder",
+        lambda: graph_stub,
+    )
+
+    captured: dict[str, Any] = {}
+
+    def _capture(_registry: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "akosha.mcp.tools.akosha_tools.register_akosha_tools",
+        _capture,
+    )
+
+    server_mod.set_shared_analytics_service(shared)
+    try:
+        await register_akosha_group(app)
+    finally:
+        server_mod.set_shared_analytics_service(None)
+
+    assert captured["analytics_service"] is shared
+
+
+@pytest.mark.asyncio
+async def test_shared_analytics_service_setter_and_clear() -> None:
+    from akosha.mcp import server as server_mod
+
+    shared = MagicMock(name="analytics")
+    server_mod.set_shared_analytics_service(shared)
+    try:
+        assert server_mod.get_shared_analytics_service() is shared
+        server_mod.clear_shared_services()
+        assert server_mod.get_shared_analytics_service() is None
+    finally:
+        server_mod.set_shared_analytics_service(None)
+
+
+@pytest.mark.asyncio
+async def test_analytics_tools_see_data_loaded_from_initialized_shared_service(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """An initialized shared analytics service makes the tools read real metrics."""
+    from datetime import UTC, datetime, timedelta
+
+    from akosha.mcp import server as server_mod
+    from akosha.processing.analytics import TimeSeriesAnalytics
+
+    db_path = tmp_path / "metrics.db"
+    writer = TimeSeriesAnalytics(db_path=str(db_path))
+    await writer.initialize()
+    now = datetime.now(UTC)
+    await writer.add_metric(
+        metric_name="conversation_count",
+        value=10.0,
+        system_id="system-1",
+        timestamp=now - timedelta(hours=1),
+    )
+    await writer.add_metric(
+        metric_name="conversation_count",
+        value=20.0,
+        system_id="system-1",
+        timestamp=now,
+    )
+    await writer.aclose()
+
+    loaded = TimeSeriesAnalytics(db_path=str(db_path))
+    assert loaded.get_metric_names() == []
+    await loaded.initialize()
+
+    app = _DummyFastMCP()
+    monkeypatch.setattr(
+        "akosha.processing.embeddings.get_embedding_service",
+        lambda: _make_embedding_service_stub(),
+    )
+    monkeypatch.setattr(
+        "akosha.processing.knowledge_graph.KnowledgeGraphBuilder",
+        lambda: MagicMock(),
+    )
+    monkeypatch.setattr(
+        "akosha.mcp.tools.group_registers._try_create_hot_store",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "akosha.mcp.tools.group_registers._get_shared_kg_builder",
+        lambda: MagicMock(),
+    )
+
+    server_mod.set_shared_analytics_service(loaded)
+    try:
+        await register_akosha_group(app)
+
+        metrics = await app.registered["akosha_get_system_metrics"]()
+        assert "conversation_count" in metrics["metric_names"]
+
+        trend = await app.registered["akosha_analyze_trends"](
+            metric_name="conversation_count",
+            system_id="system-1",
+            time_window_days=7,
+        )
+        assert "error" not in trend
+        assert trend["trend_direction"] == "increasing"
+    finally:
+        await loaded.aclose()
+        server_mod.set_shared_analytics_service(None)

@@ -8,10 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
-    from mcp_common.tools import ToolProfile
 
 from mcp_common.health import DependencyConfig, register_health_tools
-from mcp_common.tools import ToolProfile  # runtime: used in discover_tools hint
 
 from akosha import __version__
 from akosha.mcp.tools.agents_tools import register_agents_tools  # Phase 3
@@ -28,10 +26,7 @@ from akosha.mcp.tools.fitness_tools import (
 )
 from akosha.mcp.tools.otel_tools import register_otel_query_tools  # noqa: F401
 from akosha.mcp.tools.profiles import (
-    FULL_REGISTRATIONS,
     PROFILE_REGISTRATIONS,
-    REGISTRATION_DESCRIPTIONS,
-    REGISTRATION_TOOLS,
     get_active_profile,
 )
 from akosha.mcp.tools.pycharm_tools import register_pycharm_tools
@@ -206,72 +201,11 @@ def register_all_tools(
         register_cross_repo_tools(cross_repo_registry)
         logger.info("Registered cross-repo capability search tools")
 
-    # Always register the discovery meta-tool
-    _register_discovery_tool(app, profile)
-
+    # ``discover_tools`` is owned and registered by mcp-common's
+    # ``_apply_tool_profile`` Step 3. The legacy path does not register a
+    # second, differently-shaped discover_tools; production uses the W0
+    # helper exclusively.
     logger.info("Akosha MCP tools registration complete (profile=%s)", profile.value)
-
-
-def _register_discovery_tool(app: FastMCP, profile: ToolProfile) -> None:
-    """Register the discover_tools meta-tool."""
-
-    @app.tool()
-    async def discover_tools(query: str | None = None) -> dict[str, Any]:
-        """Search for available Akosha tools by name or capability. Shows tools not loaded in current profile."""
-        # Build full tool list from all groups
-        all_tools: dict[str, str] = {}
-        for group_name, tools in REGISTRATION_TOOLS.items():
-            desc = REGISTRATION_DESCRIPTIONS.get(group_name, "")
-            for tool_name in tools:
-                all_tools[tool_name] = desc
-
-        # Apply query filter
-        if query:
-            q = query.lower()
-            all_tools = {n: d for n, d in all_tools.items() if q in n.lower() or q in d.lower()}
-
-        # Determine loaded vs not-loaded based on profile
-        profile_groups = PROFILE_REGISTRATIONS.get(profile, FULL_REGISTRATIONS)
-        loaded_group_tools: set[str] = set()
-        for group_name in profile_groups:
-            loaded_group_tools.update(REGISTRATION_TOOLS.get(group_name, []))
-
-        loaded = sorted(set(all_tools.keys()) & loaded_group_tools)
-        not_loaded = sorted(set(all_tools.keys()) - loaded_group_tools)
-
-        # The hint is profile-aware: ``full`` is the default, so the
-        # static "Set AKOSHA_TOOL_PROFILE=full to enable all tools" was
-        # misleading at every profile level. Show a downgrade hint only
-        # when the operator has explicitly opted into a restricted
-        # profile, and an upgrade hint when they could see more.
-        if profile == ToolProfile.FULL:
-            hint = (
-                "All tool groups loaded. To restrict, set "
-                "AKOSHA_TOOL_PROFILE=standard (or minimal)."
-            )
-        elif profile == ToolProfile.STANDARD:
-            hint = (
-                "Standard profile active. To enable Session-Buddy, PyCharm, "
-                "OTel, Fitness, EventBridge, and cross-repo tools, set "
-                "AKOSHA_TOOL_PROFILE=full (or unset the env var to use the full default)."
-            )
-        else:  # MINIMAL
-            hint = (
-                "Minimal profile active (health probes only). Set "
-                "AKOSHA_TOOL_PROFILE=standard or =full (default) to load "
-                "core Akosha tools."
-            )
-
-        return {
-            "status": "success",
-            "profile": profile.value,
-            "query": query,
-            "loaded_tools": loaded,
-            "loaded_count": len(loaded),
-            "not_loaded_tools": not_loaded,
-            "not_loaded_count": len(not_loaded),
-            "hint": hint,
-        }
 
 
 __all__ = [

@@ -1,5 +1,4 @@
 [
-  "discover_tools",
   "get_liveness",
   "get_readiness",
   "health_check_all",

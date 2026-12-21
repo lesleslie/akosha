@@ -88,7 +88,8 @@ async def test_profile_matches_golden_fixture(
     run BEFORE the refactor to lock the legacy ``register_all_tools``
     output. After the W0 dispatch refactor, the same fixtures must
     hold — the refactor is byte-for-byte equivalent at the FastMCP
-    ``list_tools()`` level.
+    ``list_tools()`` level once ``discover_tools`` (now owned by
+    mcp-common's W0 helper) is excluded from the legacy path.
     """
     monkeypatch.setenv("AKOSHA_TOOL_PROFILE", profile)
 
@@ -170,13 +171,11 @@ async def test_w0_discover_tools_schema(monkeypatch: pytest.MonkeyPatch) -> None
     with ``name``/``description``/``inputSchema``/``group`` keys.
 
     Production routes through the W0 helper (``_apply_tool_profile``
-    in ``akosha/mcp/server.py``), which overrides any pre-existing
-    ``discover_tools`` registered via the legacy
-    ``_register_discovery_tool``. The legacy dict{status, profile,
-    loaded_count, ...} schema is preserved only in the legacy
-    ``register_all_tools``-backed tests (see
-    ``tests/unit/test_mcp_tools_profiles.py``); production callers
-    see the W0 schema documented here.
+    in ``akosha/mcp/server.py``), which registers the canonical
+    ``discover_tools`` meta-tool. Akosha's legacy ``register_all_tools``
+    path no longer registers a duplicate with the old dict{status, profile,
+    loaded_count, ...} schema; production callers see the W0 schema
+    documented here.
     """
     monkeypatch.setenv("AKOSHA_TOOL_PROFILE", "minimal")
 

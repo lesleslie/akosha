@@ -270,3 +270,87 @@ async def test_the_health_payload_carries_the_metrics_feed(
             assert field in feed
         assert feed["entities_count"] == 0
         assert feed["status"] in {"healthy", "warming_up", "degraded", "failed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fastmcp_factory", "patched_lifespan")
+async def test_metrics_feed_is_included_in_aggregate_data_feeds_ok(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A degraded metrics feed must make ``data_feeds_ok`` false."""
+    import time
+
+    from mcp_common.health.feed import HealthFeedState
+
+    from akosha.mcp import server as server_mod
+    from akosha.mcp.server import create_app, get_health_probe
+
+    healthy_state = HealthFeedState(
+        entities_count=1,
+        cycles_total=1,
+        ingester_running=True,
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_code_graphs_feed_state",
+        AsyncMock(return_value=(healthy_state, True)),
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_knowledge_graph_feed_state",
+        lambda _kg: (healthy_state, 1, True),
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_local_traces_feed_state",
+        AsyncMock(return_value=(healthy_state, 1)),
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_mcp_tool_call_feed_state",
+        AsyncMock(return_value=(healthy_state, 1)),
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_aging_feed_state",
+        lambda _count: (healthy_state, True),
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_skills_signer_feed_state",
+        lambda _signer: healthy_state,
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_metrics_feed_state",
+        AsyncMock(return_value=healthy_state),
+    )
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(
+        "akosha.observability.prometheus_metrics.generate_metrics", lambda: "metrics"
+    )
+    app = cast("Any", create_app())
+    lifespan = app._mcp_server.lifespan
+    async with lifespan(app):
+        probe = get_health_probe()
+        assert probe is not None
+
+        healthy_result = await probe()
+        assert healthy_result["_aggregate"]["data_feeds_ok"] is True
+
+        degraded_state = HealthFeedState(
+            entities_count=1,
+            cycles_total=1,
+            ingester_running=True,
+            errors_total=1,
+            last_error_at=time.time(),
+        )
+        monkeypatch.setattr(
+            server_mod,
+            "_metrics_feed_state",
+            AsyncMock(return_value=degraded_state),
+        )
+        degraded_result = await probe()
+        assert degraded_result["metrics_feed"]["status"] == "degraded"
+        assert degraded_result["_aggregate"]["data_feeds_ok"] is False

@@ -6,7 +6,6 @@
   "akosha_list_skills",
   "akosha_publish_to_eventbridge",
   "akosha_run_fitness_analysis",
-  "discover_tools",
   "get_liveness",
   "get_readiness",
   "health_check_all",
