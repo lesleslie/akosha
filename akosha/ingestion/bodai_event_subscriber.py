@@ -7,11 +7,17 @@ historical poll fallback (5-second interval poll of
 ``websocket_tool_invocation/v1/*``) was removed in 2026-09-26; this
 Redis Streams subscription is now the sole ingestion path.
 Mahavishnu's producer (commit 7b2c498c) ``xadd``\s envelopes onto the
-``bodai:events`` stream; this subscriber consumes them, filters to
-``topic == "websocket_tool_invocation"``, embeds each payload via the
-existing ``EmbeddingService``, and inserts a ``HotRecord`` into the
-HotStore. Rows whose schema version doesn't match the active
-``SUPPORTED_SCHEMA_VERSION`` are silently skipped (forward-compat).
+``bodai:events`` stream; this subscriber consumes them, filters to the
+indexed channels -- ``websocket_tool_invocation`` and the ``bodai.hooks.*``
+hook channels -- embeds each payload via the existing
+``EmbeddingService``, and inserts a ``HotRecord`` into the HotStore.
+The payload's ``version`` field is metadata, not an ingestion gate:
+hook payloads do not carry one.
+
+On startup a background maintenance task pages through the group's PEL
+with ``XAUTOCLAIM`` and then removes stale auto-generated consumers in
+pages. Consumers that still own pending entries -- or whose pending
+count cannot be read -- are preserved.
 
 A persistent watermark row in the HotStore carries the highest message id
 indexed so far. It is NOT the resume point: the read asks for NEW
@@ -52,10 +58,13 @@ import json
 import logging
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from akosha.models import RESERVED_WATERMARK_CONVERSATION_ID, HotRecord
 from akosha.processing.embeddings import get_embedding_service
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -64,19 +73,27 @@ logger = logging.getLogger(__name__)
 #: ``mahavishnu/core/events/redis_publisher.py``.
 STREAM_NAME: str = "bodai:events"
 
-#: The topic this subscriber filters for. Anything else on the stream
-#: is XACK'd but not indexed into the HotStore.
+#: The canonical websocket tool-invocation channel this subscriber
+#: indexes alongside the ``bodai.hooks.*`` family. Anything else on the
+#: stream is XACK'd but not indexed into the HotStore.
 TOOL_INVOCATION_TOPIC: str = "websocket_tool_invocation"
-
-#: Channels whose payloads become HotStore rows. ``websocket_tool_invocation``
-#: is the canonical name; ``bodai.hooks.post-tool-use`` is what
-#: ``mahavishnu``'s hook bridge actually publishes to ``bodai:events``.
-INDEXED_CHANNELS: frozenset[str] = frozenset(
-    {"websocket_tool_invocation", "bodai.hooks.post-tool-use"}
-)
 
 #: The channel ``mahavishnu``'s hook bridge publishes tool events on.
 HOOK_EVENT_CHANNEL: str = "bodai.hooks.post-tool-use"
+
+#: Prefix shared by every hook-bridge channel (``bodai.hooks.*``).
+HOOK_CHANNEL_PREFIX: str = "bodai.hooks."
+
+#: Channels whose payloads become HotStore rows. ``websocket_tool_invocation``
+#: is the canonical websocket name; ``bodai.hooks.*`` is the family the
+#: hook bridge publishes to ``bodai:events``.
+INDEXED_CHANNELS: frozenset[str] = frozenset({TOOL_INVOCATION_TOPIC, HOOK_EVENT_CHANNEL})
+
+
+def is_indexed_channel(topic: str) -> bool:
+    """Whether a stream channel should become a HotStore row."""
+    return topic in INDEXED_CHANNELS or topic.startswith(HOOK_CHANNEL_PREFIX)
+
 
 #: How many times a message may fail to index before it is dropped.
 #:
@@ -115,9 +132,19 @@ RETRY_CLAIM_IDLE_FACTOR: float = 2.0
 #: How many pending entries one reclaim sweep may bring back.
 RETRY_CLAIM_COUNT: int = 10
 
-#: Forward-compat gate — only rows whose ``payload["version"]`` matches
-#: this constant are indexed. Mirror of ``SUPPORTED_SCHEMA_VERSION`` in
-#: ``websocket_invocations_subscriber``.
+#: Prefix the subscriber's auto-generated per-process consumer names carry.
+#: Stale-consumer cleanup only removes consumers with this prefix.
+AUTO_CONSUMER_PREFIX: str = "akosha-"
+
+#: How many stale consumers one cleanup page deletes through a pipeline.
+STALE_CONSUMER_DELETE_BATCH_SIZE: int = 500
+
+#: Upper bound on the startup XAUTOCLAIM pages before stale-consumer cleanup.
+PENDING_DRAIN_MAX_PAGES: int = 1000
+
+#: Historical schema-version constant kept for legacy fixtures. Ingestion
+#: no longer gates on ``payload["version"]``: hook payloads do not carry a
+#: version, and a mismatch used to silently drop every row.
 SUPPORTED_SCHEMA_VERSION: str = "1.0.0"
 
 #: Reserved ``conversation_id`` for the watermark row. Distinct from
@@ -158,6 +185,19 @@ SOCKET_TIMEOUT_PER_EVENT_FACTOR: float = 2.0
 #: a healthy server.
 SOCKET_TIMEOUT_FLOOR_SECONDS: float = 10.0
 
+#: Socket timeout for the dedicated consumer-maintenance client, in
+#: seconds.
+#:
+#: The read loop's client keeps its timeout derived from per-event work
+#: (60 s with the production 30 s per-event timeout). The maintenance
+#: task is different: ``XINFO CONSUMERS`` on a leaked group with
+#: hundreds of thousands of consumers took 158 seconds in
+#: ``scripts/recover_event_stream.py``, which uses a 600-second client
+#: for exactly this call. Running maintenance on the read-loop client
+#: made every startup time out in ``XINFO CONSUMERS`` and delete
+#: nothing, so maintenance gets its own long-timeout client.
+MAINTENANCE_SOCKET_TIMEOUT_SECONDS: float = 600.0
+
 #: The column the substrate's ``conversations`` table keys on. A row
 #: found under this key IS the event with this identity.
 _CONVERSATION_KEY_COLUMN = "conversation_id"
@@ -190,6 +230,49 @@ DEFAULT_RECONNECT_BACKOFF_MAX_SECONDS: float = 30.0
 #: group's ``last-delivered-id`` is the durable position instead: it
 #: outlives the process, and ``>`` delivers everything after it.
 NEW_MESSAGES: str = ">"
+
+
+def _is_missing_group(exc: BaseException) -> bool:
+    """True when Redis reports that the consumer group does not exist."""
+    text = str(exc).upper()
+    return "NOGROUP" in text or "NO SUCH CONSUMER GROUP" in text
+
+
+def _decode_consumer_name(entry: dict[str, Any]) -> str:
+    """Decode one XINFO CONSUMERS row's name (Redis returns bytes)."""
+    raw = entry.get("name")
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw or "")
+
+
+def _consumer_pending(entry: dict[str, Any]) -> int | None:
+    """Read one consumer's pending count; ``None`` when unreadable.
+
+    ``None`` is not zero: an unreadable count must preserve the consumer
+    because DELCONSUMER would destroy its pending messages.
+    """
+    raw = entry.get("pending")
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except TypeError, ValueError:
+        return None
+
+
+def _batched(items: list[str], size: int) -> Iterator[list[str]]:
+    """Yield consecutive chunks of at most ``size`` items, lazily."""
+    batch: list[str] = []
+    for item in items:
+        batch.append(item)
+        if len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
 
 
 def _stream_id_key(message_id: str) -> tuple[int, int] | None:
@@ -331,6 +414,7 @@ class BodaiToolInvocationSubscriber:
         xreadgroup_block_ms: int = 1500,
         per_event_timeout_seconds: float = 30.0,
         consumer_name: str | None = None,
+        maintenance_socket_timeout_seconds: float = MAINTENANCE_SOCKET_TIMEOUT_SECONDS,
     ) -> None:
         """Initialize the subscriber.
 
@@ -341,12 +425,16 @@ class BodaiToolInvocationSubscriber:
             xreadgroup_block_ms: Block timeout for ``xreadgroup``.
             per_event_timeout_seconds: Timeout for the per-message pipeline.
             consumer_name: Stable consumer name. ``None`` auto-generates.
+            maintenance_socket_timeout_seconds: Socket timeout for the
+                dedicated consumer-maintenance client. Must be long
+                enough for ``XINFO CONSUMERS`` on a leaked group.
         """
         self._redis_url = redis_url
         self._consumer_group = consumer_group
         self._hot_store = hot_store
         self._xreadgroup_block_ms = xreadgroup_block_ms
         self._per_event_timeout_seconds = per_event_timeout_seconds
+        self._maintenance_socket_timeout_seconds = maintenance_socket_timeout_seconds
         # How long a pending entry must be idle before the sweep may
         # reclaim it. Longer than the per-event processing timeout, so
         # a peer process cannot claim an entry that this process is
@@ -373,6 +461,11 @@ class BodaiToolInvocationSubscriber:
         # updates could interleave into a duplicate-key error. See
         # ``_update_watermark``.
         self._watermark_lock = asyncio.Lock()
+        # True while the startup maintenance task is draining pending
+        # entries and removing stale consumers. The read loop skips its
+        # own reclaim sweep while it runs so the two do not race on the
+        # XAUTOCLAIM cursor.
+        self._maintenance_active = False
         # How many stream entries this subscriber has consumed. The
         # health payload publishes it as the producer's WORK, which is
         # what distinguishes "the feed is starved" from "the feed is
@@ -382,9 +475,10 @@ class BodaiToolInvocationSubscriber:
         # row: the indexed channels, plus the entries whose channel
         # could not be read at all. This is the counter the stall
         # signal must use -- "entries read" counts the traffic that
-        # was never going to be indexed (the hook bridge publishes six
-        # channels and only one of them is indexed), so gating on it
-        # would report a healthy pipeline as stalled.
+        # was never going to be indexed (non-indexed topics such as
+        # ``pattern.detected`` share the stream with the indexed
+        # ``websocket_tool_invocation`` and ``bodai.hooks.*`` channels),
+        # so gating on it would report a healthy pipeline as stalled.
         self._entries_candidate = 0
         # How many HotStore rows this subscriber actually landed.
         self._entries_indexed = 0
@@ -408,7 +502,9 @@ class BodaiToolInvocationSubscriber:
         self._claim_cursor: str = "0-0"
         self._running = False
         self._task: asyncio.Task[None] | None = None
+        self._maintenance_task: asyncio.Task[None] | None = None
         self._redis_client: Any = None
+        self._maintenance_client: Any = None
 
     @property
     def running(self) -> bool:
@@ -463,6 +559,11 @@ class BodaiToolInvocationSubscriber:
     def embedding_dim(self) -> int:
         """Embedding dim of the HotStore; used for the zero-vector watermark."""
         return getattr(self._hot_store, "_embedding_dim", 384)
+
+    @property
+    def maintenance_socket_timeout_seconds(self) -> float:
+        """Socket timeout for the consumer-maintenance client, in seconds."""
+        return self._maintenance_socket_timeout_seconds
 
     @property
     def socket_timeout_seconds(self) -> float:
@@ -534,8 +635,28 @@ class BodaiToolInvocationSubscriber:
 
         self._redis_client = client
         self._consumer_name = self._consumer_name or self._auto_consumer_name()
+        # A fresh start drains from the beginning of the PEL rather than
+        # resuming a cursor left by an earlier in-process stop/start.
+        self._claim_cursor = "0-0"
+        # Maintenance runs on its own long-timeout client so the slow
+        # ``XINFO CONSUMERS`` read on a leaked group does not inherit the
+        # read loop's per-event socket timeout. Fall back to the main
+        # client when the second client cannot be built.
+        maintenance_client = _create_redis_client(
+            self._redis_url,
+            socket_timeout=self._maintenance_socket_timeout_seconds,
+        )
+        if maintenance_client is None or maintenance_client is client:
+            maintenance_client = client
+            self._maintenance_client = None
+        else:
+            self._maintenance_client = maintenance_client
         self._running = True
         self._task = asyncio.create_task(self._run_loop())
+        self._maintenance_active = True
+        self._maintenance_task = asyncio.create_task(
+            self._maintain_consumer_group(maintenance_client)
+        )
         logger.info(
             "BodaiToolInvocationSubscriber started "
             "(stream=%s, group=%s, block_ms=%d, timeout=%.1fs, "
@@ -564,7 +685,25 @@ class BodaiToolInvocationSubscriber:
             except Exception as exc:
                 logger.warning("BodaiToolInvocationSubscriber task raised: %s", exc)
         self._task = None
+        self._maintenance_active = False
+        maintenance = self._maintenance_task
+        self._maintenance_task = None
+        if maintenance is not None:
+            if not maintenance.done():
+                maintenance.cancel()
+                try:
+                    await maintenance
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.warning("BodaiToolInvocationSubscriber maintenance task raised: %s", exc)
+            elif not maintenance.cancelled():
+                exc = maintenance.exception()
+                if exc is not None:
+                    logger.warning("BodaiToolInvocationSubscriber maintenance task raised: %s", exc)
         client = self._redis_client
+        maintenance_client = self._maintenance_client
+        self._maintenance_client = None
         if client is not None and self._consumer_name:
             await self._release_consumer(client)
         if client is not None:
@@ -574,6 +713,12 @@ class BodaiToolInvocationSubscriber:
                 with contextlib.suppress(Exception):
                     await client.close()
             self._redis_client = None
+        if maintenance_client is not None and maintenance_client is not client:
+            try:
+                await maintenance_client.aclose()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await maintenance_client.close()
         if not self._consumer_name_supplied:
             self._consumer_name = None
         logger.info("BodaiToolInvocationSubscriber stopped")
@@ -906,14 +1051,20 @@ class BodaiToolInvocationSubscriber:
         The first sweep runs immediately: ``_last_sweep_at`` starts at
         zero and the monotonic clock does not.
         """
+        if self._maintenance_active:
+            return
         now = time.monotonic()
         if now - self._last_sweep_at < self._retry_claim_min_idle_ms / 1000:
             return
         self._last_sweep_at = now
         await self._retry_pending(client)
 
-    async def _retry_pending(self, client: Any) -> None:
+    async def _retry_pending(self, client: Any) -> bool:
         """Redeliver this consumer's own pending entries so retries happen.
+
+        Returns ``False`` when the reclaim call itself failed, so the
+        bounded startup drain can tell a transport failure apart from
+        reaching the end of the PEL.
 
         ``XREADGROUP`` with ``>`` NEVER returns a message that is already
         pending for this consumer. Verified against Redis 7.4: a
@@ -942,7 +1093,7 @@ class BodaiToolInvocationSubscriber:
         entry out from under a processor that is still working on it.
         """
         if not self._consumer_name:
-            return
+            return False
         try:
             claimed = await client.xautoclaim(
                 STREAM_NAME,
@@ -958,7 +1109,7 @@ class BodaiToolInvocationSubscriber:
                 "entries will not be retried this round",
                 exc,
             )
-            return
+            return False
         # Carry the cursor forward. Redis returns the id the NEXT sweep
         # should resume from, and the scan only ever examines
         # ``count * 10`` entries of the pending list per call -- an entry
@@ -971,10 +1122,10 @@ class BodaiToolInvocationSubscriber:
         # so the next sweep starts over.
         self._claim_cursor = self._next_cursor(claimed)
         if not claimed:
-            return
+            return True
         entries = claimed[1] if len(claimed) > 1 else []
         if not entries:
-            return
+            return True
         logger.info(
             "akosha.bodai_subscriber: reclaiming %d pending entr%s for retry",
             len(entries),
@@ -985,13 +1136,173 @@ class BodaiToolInvocationSubscriber:
             *(self._process_entry(entry, client=client) for entry in entries),
             return_exceptions=True,
         )
+        return True
+
+    async def _maintain_consumer_group(self, client: Any) -> None:
+        """Reclaim pending entries, then remove stale leaked consumers.
+
+        Runs once per process start in a background task, on the
+        dedicated long-timeout maintenance client: ``XINFO CONSUMERS``
+        on a large leaked group is slow (158 s observed), and blocking
+        the server lifespan on it would delay startup. Draining the PEL
+        first moves recoverable entries to this process; stale consumers
+        that still own pending entries are preserved by the cleanup.
+        """
+        try:
+            await self._drain_pending_entries(client)
+            await self._cleanup_stale_consumers(client)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "akosha.bodai_subscriber: consumer maintenance failed: %s",
+                exc,
+            )
+        finally:
+            self._maintenance_active = False
+
+    async def _drain_pending_entries(self, client: Any) -> None:
+        """Page through the group's PEL with ``XAUTOCLAIM`` until it wraps."""
+        if not self._consumer_name:
+            return
+        for _ in range(PENDING_DRAIN_MAX_PAGES):
+            cursor_before = self._claim_cursor
+            if not await self._retry_pending(client):
+                logger.warning(
+                    "akosha.bodai_subscriber: pending drain stopped early: xautoclaim failed"
+                )
+                return
+            if self._claim_cursor in {"0-0", cursor_before}:
+                return
+        logger.warning(
+            "akosha.bodai_subscriber: pending drain stopped after %d pages",
+            PENDING_DRAIN_MAX_PAGES,
+        )
+
+    async def _cleanup_stale_consumers(
+        self, client: Any, *, page_size: int = STALE_CONSUMER_DELETE_BATCH_SIZE
+    ) -> int:
+        """Delete stale auto-generated consumers in pages; return the count.
+
+        Only consumers this subscriber generated (``akosha-...``), other
+        than the current one, with a readable pending count of zero are
+        removed. ``XGROUP DELCONSUMER`` destroys pending messages, so a
+        consumer that still owns one -- or whose pending count cannot be
+        read -- is preserved.
+
+        The pending counts come from one ``XINFO CONSUMERS`` snapshot,
+        while deletion happens in later pages. A live peer whose
+        consumer read as empty at snapshot time could receive a message
+        before its ``DELCONSUMER`` executes; that race is inherent to
+        the snapshot-and-delete approach (the recovery script has it
+        too). Run this on the maintenance client, whose long timeout is
+        required on a group with hundreds of thousands of consumers.
+        """
+        xinfo = getattr(client, "xinfo_consumers", None)
+        if not callable(xinfo):
+            logger.warning(
+                "akosha.bodai_subscriber: client has no xinfo_consumers; "
+                "skipping stale consumer cleanup"
+            )
+            return 0
+        try:
+            rows = xinfo(STREAM_NAME, self._consumer_group)
+            if inspect.isawaitable(rows):
+                rows = await rows
+        except Exception as exc:
+            if _is_missing_group(exc):
+                return 0
+            logger.warning(
+                "akosha.bodai_subscriber: could not list consumers (%s); "
+                "skipping stale consumer cleanup",
+                exc,
+            )
+            return 0
+        names, preserved = self._classify_stale_consumers(rows or [])
+        # Release the full XINFO CONSUMERS row list before paging through
+        # the deletions: on the leaked group it is hundreds of thousands
+        # of rows, and the recovery script deliberately drops it too.
+        rows = None
+        if not names:
+            return 0
+        deleted = 0
+        for page in _batched(names, max(1, page_size)):
+            try:
+                await self._delete_consumer_page(client, page)
+            except Exception as exc:
+                logger.warning(
+                    "akosha.bodai_subscriber: failed to delete a page of stale "
+                    "consumers (%s); stopping cleanup after %d",
+                    exc,
+                    deleted,
+                )
+                break
+            deleted += len(page)
+        if deleted:
+            logger.info(
+                "akosha.bodai_subscriber: deleted %d stale consumer%s in pages "
+                "(preserved %d with pending or unknown state)",
+                deleted,
+                "" if deleted == 1 else "s",
+                preserved,
+            )
+        return deleted
+
+    def _classify_stale_consumers(self, rows: list[Any]) -> tuple[list[str], int]:
+        """Split XINFO CONSUMERS rows into deletable names and preserved count."""
+        current = self._consumer_name
+        deletable: list[str] = []
+        preserved = 0
+        for raw_row in rows:
+            try:
+                entry = raw_row if isinstance(raw_row, dict) else dict(raw_row)
+            except TypeError, ValueError:
+                continue
+            name = _decode_consumer_name(entry)
+            if not name or name == current or not name.startswith(AUTO_CONSUMER_PREFIX):
+                continue
+            pending = _consumer_pending(entry)
+            if pending == 0:
+                deletable.append(name)
+            else:
+                preserved += 1
+        return deletable, preserved
+
+    async def _delete_consumer_page(self, client: Any, names: list[str]) -> None:
+        """Delete one page of consumers, pipelined when the client supports it."""
+        if not names:
+            return
+        pipeline_factory = getattr(client, "pipeline", None)
+        if callable(pipeline_factory):
+            try:
+                signature = inspect.signature(pipeline_factory)
+            except TypeError, ValueError:
+                pipeline = pipeline_factory()
+            else:
+                accepts_transaction = any(
+                    param.name == "transaction" or param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in signature.parameters.values()
+                )
+                pipeline = (
+                    pipeline_factory(transaction=False)
+                    if accepts_transaction
+                    else pipeline_factory()
+                )
+            for name in names:
+                pipeline.xgroup_delconsumer(STREAM_NAME, self._consumer_group, name)
+            result = pipeline.execute()
+            if inspect.isawaitable(result):
+                await result
+            return
+        for name in names:
+            await client.xgroup_delconsumer(STREAM_NAME, self._consumer_group, name)
 
     @staticmethod
     def _auto_consumer_name() -> str:
         """Generate a unique consumer name per process."""
         import uuid
 
-        return f"akosha-{uuid.uuid4().hex[:12]}"
+        return f"{AUTO_CONSUMER_PREFIX}{uuid.uuid4().hex[:12]}"
 
     @staticmethod
     def _next_cursor(claimed: Any) -> str:
@@ -1089,7 +1400,7 @@ class BodaiToolInvocationSubscriber:
         # Filter: only the indexed channels become HotStore rows. Other
         # topics (e.g. ``pattern.detected``) flow through and are XACKed
         # but never indexed.
-        if topic not in INDEXED_CHANNELS:
+        if not is_indexed_channel(topic):
             logger.debug(
                 "BodaiToolInvocationSubscriber: skipping topic=%s message_id=%s",
                 topic,
@@ -1153,9 +1464,8 @@ class BodaiToolInvocationSubscriber:
             await self._update_watermark(message_id)
             await self._safe_xack(client, message_id)
         else:
-            # Schema version mismatch or empty content — drop, no
-            # watermark bump (we processed it on the wire but didn't
-            # add a new HotStore row).
+            # Empty content — drop, no watermark bump (we processed it
+            # on the wire but didn't add a new HotStore row).
             await self._safe_xack(client, message_id)
 
     async def _note_index_failure(self, client: Any, message_id: str, *, reason: str) -> None:
@@ -1363,13 +1673,11 @@ class BodaiToolInvocationSubscriber:
     ) -> bool:
         """Embed ``payload`` and insert a HotRecord; return True on success.
 
-        Returns ``False`` (without raising) when the schema version
-        doesn't match or the content is empty — the caller still
-        XACKs because the message is structurally fine, just ignored.
+        Returns ``False`` (without raising) when the content is empty —
+        the caller still XACKs because the message is structurally fine,
+        just ignored. The payload's ``version`` field is metadata, not a
+        gate: hook payloads do not carry one.
         """
-        version = payload.get("version")
-        if version is not None and version != SUPPORTED_SCHEMA_VERSION:
-            return False
         content = self._build_content(payload, topic=topic)
         if not content:
             return False
@@ -1400,7 +1708,7 @@ class BodaiToolInvocationSubscriber:
         row. Both strings are embedded, so the label is part of the
         vector.
         """
-        if topic == HOOK_EVENT_CHANNEL or "harness" in payload:
+        if topic.startswith(HOOK_CHANNEL_PREFIX) or "harness" in payload:
             return (
                 f"hook tool invocation: "
                 f"event={payload.get('event') or '?'} "

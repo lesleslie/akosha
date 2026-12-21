@@ -203,6 +203,54 @@ class TestStartReportsTheTruth:
         assert await start_event_subscriber(None) is False
 
 
+class TestTheHealthFlagTracksTheInnerSubscriber:
+    """The flag follows the read loop doing the work, not a start snapshot."""
+
+    async def test_true_when_inner_subscriber_is_running(self) -> None:
+        inner = MagicMock(running=True, start=AsyncMock(), stop=AsyncMock())
+        stack = WebSocketInvocationsSubscriber(hot_store=MagicMock(), bodai_subscriber=inner)
+
+        assert await start_event_subscriber(stack) is True
+
+    async def test_false_when_inner_stops_after_a_successful_start(self) -> None:
+        """The orchestrator's cached ``_running`` must not mask a dead inner loop."""
+        inner = MagicMock(running=True, start=AsyncMock(), stop=AsyncMock())
+        stack = WebSocketInvocationsSubscriber(hot_store=MagicMock(), bodai_subscriber=inner)
+        assert await start_event_subscriber(stack) is True
+
+        inner.running = False
+
+        assert stack.running is True
+        assert await start_event_subscriber(stack) is False
+
+    async def test_reads_inner_state_even_when_stack_cache_is_false(self) -> None:
+        inner = MagicMock(running=True, start=AsyncMock(), stop=AsyncMock())
+        stack = MagicMock()
+        stack._bodai_subscriber = inner
+        stack.running = False
+        stack.start = AsyncMock()
+
+        assert await start_event_subscriber(stack) is True
+
+    async def test_reads_inner_state_when_stack_cache_is_true(self) -> None:
+        inner = MagicMock(running=False, start=AsyncMock(), stop=AsyncMock())
+        stack = MagicMock()
+        stack._bodai_subscriber = inner
+        stack.running = True
+        stack.start = AsyncMock()
+
+        assert await start_event_subscriber(stack) is False
+
+    async def test_simple_stack_without_inner_uses_its_own_running(self) -> None:
+        class _Stack:
+            running = True
+
+            async def start(self) -> None:
+                return None
+
+        assert await start_event_subscriber(_Stack()) is True
+
+
 class TestTheBodaiSubscriberIsNotGatedOnTheWebsocketOne:
     """The two subscriber blocks are independent flags.
 

@@ -660,17 +660,17 @@ class TestIndexesToolInvocationEnvelope:
 
 
 # ---------------------------------------------------------------------------
-# 3. Unknown schema versions are skipped (forward-compat)
+# 3. The payload version is metadata, not an ingestion gate
 # ---------------------------------------------------------------------------
 
 
-class TestSkipsUnknownSchemaVersion:
+class TestSchemaVersionDoesNotGate:
     @pytest.mark.asyncio
-    async def test_skips_unknown_schema_version(
+    async def test_indexes_payload_with_unknown_schema_version(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """``payload.version != "1.0.0"`` -> no HotStore row for that envelope."""
+        """``payload.version != "1.0.0"`` (or absent) still indexes."""
         _patch_embedding_service(monkeypatch)
         hot = await _make_hot_store()
 
@@ -686,7 +686,6 @@ class TestSkipsUnknownSchemaVersion:
                 group = "akosha-tool-invocation-indexers"
                 await _inject_client(sub, client, group)
 
-                # Future-version envelope: must not be indexed.
                 await _xadd_wire(
                     client,
                     topic=TOOL_INVOCATION_TOPIC,
@@ -704,11 +703,118 @@ class TestSkipsUnknownSchemaVersion:
                     sub._running = False
                     await asyncio.wait_for(loop_task, timeout=1.0)
 
-                # No indexed row (the watermark row also absent because
-                # the message was filtered before reaching the watermark).
                 rows = hot.conn.execute("SELECT conversation_id FROM conversations").fetchall()
                 conv_ids = [r[0] for r in rows]
-                assert "evt-future" not in conv_ids
+                assert "evt-future" in conv_ids
+            finally:
+                await client.aclose()
+        finally:
+            await _close_hot_store(hot)
+
+    @pytest.mark.asyncio
+    async def test_indexes_hook_payload_without_a_version(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The hook bridge writes no version field; the row must still land."""
+        _patch_embedding_service(monkeypatch)
+        hot = await _make_hot_store()
+
+        try:
+            client = fakeredis.aioredis.FakeRedis(decode_responses=False)
+            try:
+                sub = BodaiToolInvocationSubscriber(
+                    redis_url="redis://test",
+                    hot_store=hot,
+                    xreadgroup_block_ms=10,
+                    consumer_name="c1",
+                )
+                group = "akosha-tool-invocation-indexers"
+                await _inject_client(sub, client, group)
+
+                await _xadd_wire(
+                    client,
+                    topic="bodai.hooks.user-prompt-submit",
+                    payload={"event": "UserPromptSubmit", "harness": "pax"},
+                    headers={"event_id": "evt-prompt"},
+                )
+
+                sub._running = True
+                loop_task = asyncio.create_task(sub._run_loop())
+                try:
+                    assert await _wait_until_processed(sub, client, group), (
+                        "the entry was never read and acked"
+                    )
+                finally:
+                    sub._running = False
+                    await asyncio.wait_for(loop_task, timeout=1.0)
+
+                rows = hot.conn.execute("SELECT conversation_id FROM conversations").fetchall()
+                conv_ids = [r[0] for r in rows]
+                assert "evt-prompt" in conv_ids
+            finally:
+                await client.aclose()
+        finally:
+            await _close_hot_store(hot)
+
+
+# ---------------------------------------------------------------------------
+# 3b. Pending entries from stale consumers are reclaimed before cleanup
+# ---------------------------------------------------------------------------
+
+
+class TestStaleConsumerPendingReclaim:
+    @pytest.mark.asyncio
+    async def test_pending_entry_is_reclaimed_and_stale_consumer_removed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """XAUTOCLAIM moves the pending entry, then cleanup deletes the leak."""
+        _patch_embedding_service(monkeypatch)
+        hot = await _make_hot_store()
+
+        try:
+            client = fakeredis.aioredis.FakeRedis(decode_responses=False)
+            try:
+                group = "akosha-tool-invocation-indexers"
+                await _ensure_group(client, group)
+                await _xadd_wire(
+                    client,
+                    topic="bodai.hooks.post-tool-use",
+                    payload={"event": "PostToolUse", "tool_name": "Read"},
+                    headers={"event_id": "evt-stale"},
+                )
+                # A leaked consumer read the entry and never ACKed it.
+                await client.xreadgroup(
+                    groupname=group,
+                    consumername="akosha-old111",
+                    streams={STREAM_NAME: ">"},
+                    count=10,
+                )
+                assert await _xack_count(client, group) == 1
+
+                sub = BodaiToolInvocationSubscriber(
+                    redis_url="redis://test",
+                    hot_store=hot,
+                    xreadgroup_block_ms=10,
+                    consumer_name="akosha-new222",
+                )
+                sub._redis_client = client
+                sub._retry_claim_min_idle_ms = 0
+
+                await sub._maintain_consumer_group(client)
+
+                rows = hot.conn.execute("SELECT conversation_id FROM conversations").fetchall()
+                assert "evt-stale" in [r[0] for r in rows]
+                assert await _xack_count(client, group) == 0
+
+                consumers = await client.xinfo_consumers(STREAM_NAME, group)
+                names = [
+                    c["name"].decode() if isinstance(c["name"], bytes) else str(c["name"])
+                    for c in consumers
+                ]
+                assert "akosha-new222" in names
+                assert "akosha-old111" not in names
             finally:
                 await client.aclose()
         finally:

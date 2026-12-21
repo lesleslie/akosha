@@ -51,6 +51,7 @@ import pytest
 from akosha.ingestion.bodai_event_subscriber import (
     DEFAULT_RECONNECT_BACKOFF_MAX_SECONDS,
     DEFAULT_RECONNECT_BACKOFF_SECONDS,
+    MAINTENANCE_SOCKET_TIMEOUT_SECONDS,
     MAX_INDEX_RETRIES,
     STREAM_NAME,
     SUPPORTED_SCHEMA_VERSION,
@@ -62,6 +63,7 @@ from akosha.ingestion.bodai_event_subscriber import (
     _create_redis_client,
     _is_newer,
     _stream_id_key,
+    is_indexed_channel,
 )
 
 # ---------------------------------------------------------------------------
@@ -333,6 +335,19 @@ class TestTheSocketTimeoutIsDerivedFromTheConfiguredWork:
         kwargs = fake_aioredis.from_url.call_args.kwargs
         assert kwargs["socket_timeout"] == subscriber.socket_timeout_seconds
 
+    def test_the_maintenance_client_timeout_is_long_enough_for_xinfo(self) -> None:
+        """``XINFO CONSUMERS`` on the leaked group needs minutes, not 60 s."""
+        subscriber = _make_subscriber(per_event_timeout_seconds=30.0)
+
+        assert MAINTENANCE_SOCKET_TIMEOUT_SECONDS >= 600.0
+        assert subscriber.maintenance_socket_timeout_seconds == MAINTENANCE_SOCKET_TIMEOUT_SECONDS
+        assert subscriber.maintenance_socket_timeout_seconds > subscriber.socket_timeout_seconds
+
+    def test_the_maintenance_timeout_is_configurable(self) -> None:
+        subscriber = _make_subscriber(maintenance_socket_timeout_seconds=900.0)
+
+        assert subscriber.maintenance_socket_timeout_seconds == 900.0
+
 
 # ---------------------------------------------------------------------------
 # Constructor / properties
@@ -520,6 +535,78 @@ class TestStartHappyPath:
         # The read asks for NEW messages -- the only form that delivers
         # a message nobody has seen.
         assert client.xreadgroup.await_args.kwargs["streams"] == {STREAM_NAME: ">"}
+
+    @pytest.mark.asyncio
+    async def test_start_builds_a_long_timeout_client_for_maintenance(self) -> None:
+        """Maintenance must not inherit the read loop's 60 s socket timeout."""
+        s = _make_subscriber(
+            per_event_timeout_seconds=30.0,
+            maintenance_socket_timeout_seconds=900.0,
+        )
+        main_client = _FakeRedisClient()
+        maintenance_client = _FakeRedisClient()
+        with (
+            patch(
+                "akosha.ingestion.bodai_event_subscriber._create_redis_client",
+                side_effect=[main_client, maintenance_client],
+            ) as factory,
+            patch.object(s, "_run_loop", AsyncMock()),
+            patch.object(s, "_maintain_consumer_group", AsyncMock()) as maintain,
+        ):
+            await s.start()
+            await asyncio.sleep(0)
+
+        calls = factory.call_args_list
+        assert calls[0].kwargs["socket_timeout"] == s.socket_timeout_seconds
+        assert calls[1].kwargs["socket_timeout"] == 900.0
+        assert s._redis_client is main_client
+        assert s._maintenance_client is maintenance_client
+        maintain.assert_awaited_once_with(maintenance_client)
+
+        await s.stop()
+        main_client.aclose.assert_awaited_once()
+        maintenance_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_start_falls_back_to_the_main_client_for_maintenance(
+        self,
+    ) -> None:
+        """If the second client cannot be built, maintenance still runs."""
+        s = _make_subscriber()
+        main_client = _FakeRedisClient()
+        with (
+            patch(
+                "akosha.ingestion.bodai_event_subscriber._create_redis_client",
+                side_effect=[main_client, None],
+            ),
+            patch.object(s, "_run_loop", AsyncMock()),
+            patch.object(s, "_maintain_consumer_group", AsyncMock()) as maintain,
+        ):
+            await s.start()
+            await asyncio.sleep(0)
+
+        assert s._maintenance_client is None
+        maintain.assert_awaited_once_with(main_client)
+        await s.stop()
+        main_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_start_resets_the_claim_cursor(self) -> None:
+        s = _make_subscriber()
+        s._claim_cursor = "10-0"
+        client = _FakeRedisClient()
+        with (
+            patch(
+                "akosha.ingestion.bodai_event_subscriber._create_redis_client",
+                return_value=client,
+            ),
+            patch.object(s, "_run_loop", AsyncMock()),
+            patch.object(s, "_maintain_consumer_group", AsyncMock()),
+        ):
+            await s.start()
+            await asyncio.sleep(0)
+        assert s._claim_cursor == "0-0"
+        await s.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -1101,6 +1188,50 @@ class TestBuildContent:
         assert "surface=claude-code" in content
         assert "surface=PostToolUse" not in content
 
+    def test_every_hook_channel_uses_the_hook_template(self) -> None:
+        """The hook family is not just post-tool-use."""
+        content = BodaiToolInvocationSubscriber._build_content(
+            {
+                "event": "UserPromptSubmit",
+                "harness": "pax",
+                "session_id": "s-2",
+            },
+            topic="bodai.hooks.user-prompt-submit",
+        )
+        assert content.startswith("hook tool invocation:")
+        assert "event=UserPromptSubmit" in content
+        assert "surface=pax" in content
+
+
+class TestIndexedChannelFilter:
+    """``bodai.hooks.*`` is indexed as a family, not one hard-coded topic."""
+
+    @pytest.mark.parametrize(
+        "topic",
+        [
+            "websocket_tool_invocation",
+            "bodai.hooks.post-tool-use",
+            "bodai.hooks.user-prompt-submit",
+            "bodai.hooks.session-start",
+            "bodai.hooks.session-end",
+        ],
+    )
+    def test_indexed_channels(self, topic: str) -> None:
+        assert is_indexed_channel(topic) is True
+
+    @pytest.mark.parametrize(
+        "topic",
+        [
+            "pattern.detected",
+            "mcp.tool.call",
+            "bodai.hooks",
+            "bodai.hooksx.post-tool-use",
+            "",
+        ],
+    )
+    def test_non_indexed_channels(self, topic: str) -> None:
+        assert is_indexed_channel(topic) is False
+
 
 class TestParseTimestamp:
     """``_parse_timestamp`` parses ISO strings and falls back to now()."""
@@ -1125,12 +1256,32 @@ class TestParseTimestamp:
 
 
 class TestIndexEnvelope:
-    """``_index_envelope`` embeds + inserts; returns False on version mismatch."""
+    """``_index_envelope`` embeds + inserts; returns False on empty content."""
 
     @pytest.mark.asyncio
-    async def test_returns_false_on_schema_mismatch(self) -> None:
-        s = _make_subscriber()
-        assert await s._index_envelope({"version": "0.0.1"}, event_id="evt") is False
+    async def test_indexes_payload_with_mismatched_schema_version(self) -> None:
+        """The version field is metadata, not a gate."""
+        hot_store = MagicMock()
+        hot_store.insert = AsyncMock()
+        s = _make_subscriber(hot_store=hot_store)
+        mock_embedding = MagicMock()
+        mock_embedding.tolist = MagicMock(return_value=[0.1] * 384)
+        mock_service = MagicMock()
+        mock_service.generate_embedding = AsyncMock(return_value=mock_embedding)
+        with patch(
+            "akosha.ingestion.bodai_event_subscriber.get_embedding_service",
+            return_value=mock_service,
+        ):
+            payload = {
+                "version": "9.9.9",
+                "tool": "x",
+                "surface": "y",
+                "result": "ok",
+                "duration_ms": 1,
+                "error": "",
+            }
+            assert await s._index_envelope(payload, event_id="evt") is True
+        hot_store.insert.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_returns_false_on_empty_content(self) -> None:
@@ -1365,17 +1516,55 @@ class TestProcessEntry:
 
     @pytest.mark.asyncio
     async def test_xacks_without_watermark_when_indexed_false(self) -> None:
-        """A schema-mismatch envelope is XACKed but never bumps the watermark."""
+        """An empty-content envelope is XACKed but never bumps the watermark."""
         hot_store = MagicMock()
         hot_store.insert = AsyncMock()
         hot_store.search_similar = AsyncMock(return_value=[])
         hot_store.conn = MagicMock()
         s = _make_subscriber(hot_store=hot_store)
         client = _FakeRedisClient()
-        entry = _decode_envelope_payload(body={"version": "99.0.0"})
-        await s._process_entry(entry, client=client)
+        entry = _decode_envelope_payload()
+        with patch.object(s, "_build_content", return_value=""):
+            await s._process_entry(entry, client=client)
         client.xack.assert_awaited_once()
         hot_store.insert.assert_not_awaited()  # no row indexed
+
+    @pytest.mark.asyncio
+    async def test_indexes_a_non_post_tool_hook_channel(self) -> None:
+        """``bodai.hooks.user-prompt-submit`` is indexed like the tool channel."""
+        hot_store = MagicMock()
+        hot_store.insert = AsyncMock()
+        hot_store.search_similar = AsyncMock(return_value=[])
+        hot_store.conn = MagicMock()
+        s = _make_subscriber(hot_store=hot_store)
+        client = _FakeRedisClient()
+        mock_embedding = MagicMock()
+        mock_embedding.tolist = MagicMock(return_value=[0.0] * 384)
+        mock_service = MagicMock()
+        mock_service.generate_embedding = AsyncMock(return_value=mock_embedding)
+        entry = [
+            "1700000000000-0",
+            {
+                "channel": "bodai.hooks.user-prompt-submit",
+                "headers": '{"event_id": "evt-prompt"}',
+                "payload": json.dumps(
+                    {"event": "UserPromptSubmit", "harness": "pax", "session_id": "s-1"}
+                ),
+            },
+        ]
+        with patch(
+            "akosha.ingestion.bodai_event_subscriber.get_embedding_service",
+            return_value=mock_service,
+        ):
+            await s._process_entry(entry, client=client)
+        indexed = [
+            call.args[0]
+            for call in hot_store.insert.await_args_list
+            if getattr(call.args[0], "conversation_id", None) == "evt-prompt"
+        ]
+        assert len(indexed) == 1
+        assert "hook tool invocation" in indexed[0].content
+        client.xack.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_does_not_ack_on_timeout(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -2249,7 +2438,7 @@ class TestPendingEntriesAreActuallyRedelivered:
         client = MagicMock()
         client.xautoclaim = AsyncMock(side_effect=RuntimeError("connection reset"))
 
-        await subscriber._retry_pending(client)
+        assert await subscriber._retry_pending(client) is False
 
     async def test_an_empty_claim_does_nothing(self) -> None:
         subscriber = _make_subscriber()
@@ -2432,6 +2621,293 @@ class TestTheBatchIsBoundedByOneEntriesTimeout:
             await subscriber._process_response([["bodai:events", entries]], client=client)
 
         assert subscriber.entries_consumed == 2
+
+
+class _CleanupRedisClient(_FakeRedisClient):
+    """Fake client exposing XINFO CONSUMERS and a pipeline."""
+
+    def __init__(self, consumers: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self.xinfo_consumers = AsyncMock(return_value=consumers)
+        self.deleted: list[str] = []
+        self.deleted_pages: list[list[str]] = []
+
+    def pipeline(self, *, transaction: bool = False) -> Any:
+        _ = transaction
+        outer = self
+
+        class _Pipeline:
+            def __init__(self) -> None:
+                self.names: list[str] = []
+
+            def xgroup_delconsumer(self, _stream: str, _group: str, name: str) -> None:
+                self.names.append(name)
+
+            async def execute(self) -> list[int]:
+                outer.deleted_pages.append(list(self.names))
+                outer.deleted.extend(self.names)
+                return [0] * len(self.names)
+
+        return _Pipeline()
+
+
+class TestStaleConsumerCleanup:
+    """Stale leaked consumers are deleted in pages, safely."""
+
+    @pytest.mark.asyncio
+    async def test_deletes_only_empty_stale_consumers_in_pages(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        s._consumer_name = "akosha-current"
+        client = _CleanupRedisClient(
+            [
+                {"name": b"akosha-old1", "pending": 0},
+                {"name": b"akosha-old2", "pending": 1},
+                {"name": b"akosha-unknown", "pending": None},
+                {"name": b"akosha-current", "pending": 0},
+                {"name": b"other-service", "pending": 0},
+                {"name": b"akosha-old3", "pending": "0"},
+            ]
+        )
+        with caplog.at_level(logging.INFO, logger="akosha.ingestion.bodai_event_subscriber"):
+            deleted = await s._cleanup_stale_consumers(client, page_size=1)
+        assert deleted == 2
+        assert client.deleted_pages == [["akosha-old1"], ["akosha-old3"]]
+        assert set(client.deleted) == {"akosha-old1", "akosha-old3"}
+        assert any("deleted 2 stale consumers" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_consumer_list_failure_logs_and_preserves(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _CleanupRedisClient([])
+        client.xinfo_consumers = AsyncMock(side_effect=RuntimeError("timeout"))
+        with caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"):
+            deleted = await s._cleanup_stale_consumers(client)
+        assert deleted == 0
+        assert any("could not list consumers" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_missing_consumer_list_api_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _FakeRedisClient()
+        with caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"):
+            assert await s._cleanup_stale_consumers(client) == 0
+        assert any("no xinfo_consumers" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_missing_group_is_not_logged_as_a_list_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _CleanupRedisClient([])
+        client.xinfo_consumers = AsyncMock(
+            side_effect=RuntimeError(
+                "NOGROUP No such consumer group 'akosha-tool-invocation-indexers'"
+            )
+        )
+        with caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"):
+            assert await s._cleanup_stale_consumers(client) == 0
+        assert not any("could not list consumers" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_deletes_without_a_pipeline_when_the_client_has_none(self) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _FakeRedisClient()
+        client.xinfo_consumers = AsyncMock(return_value=[{"name": b"akosha-old1", "pending": 0}])
+        assert await s._cleanup_stale_consumers(client) == 1
+        client.xgroup_delconsumer.assert_awaited_once_with(
+            STREAM_NAME, "akosha-tool-invocation-indexers", "akosha-old1"
+        )
+
+    @pytest.mark.asyncio
+    async def test_deletes_with_a_pipeline_that_takes_no_transaction_kwarg(
+        self,
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _FakeRedisClient()
+        client.xinfo_consumers = AsyncMock(return_value=[{"name": b"akosha-old1", "pending": 0}])
+        deleted: list[str] = []
+
+        class _Pipeline:
+            def __init__(self) -> None:
+                self.names: list[str] = []
+
+            def xgroup_delconsumer(self, _stream: str, _group: str, name: str) -> None:
+                self.names.append(name)
+
+            async def execute(self) -> list[int]:
+                deleted.extend(self.names)
+                return [0] * len(self.names)
+
+        def _pipeline_factory() -> _Pipeline:
+            return _Pipeline()
+
+        client.pipeline = _pipeline_factory  # type: ignore[method-assign]
+        assert await s._cleanup_stale_consumers(client) == 1
+        assert deleted == ["akosha-old1"]
+
+    @pytest.mark.asyncio
+    async def test_a_type_error_inside_the_pipeline_factory_is_not_masked(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _CleanupRedisClient([{"name": b"akosha-old1", "pending": 0}])
+        calls: list[bool] = []
+
+        def _pipeline_factory(*, transaction: bool = True) -> Any:
+            calls.append(transaction)
+            raise TypeError("unrelated factory bug")
+
+        client.pipeline = _pipeline_factory  # type: ignore[method-assign]
+        with caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"):
+            assert await s._cleanup_stale_consumers(client) == 0
+        assert calls == [False]
+        assert any("failed to delete a page" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_delete_page_failure_stops_and_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _CleanupRedisClient([{"name": b"akosha-old1", "pending": 0}])
+        client.pipeline = MagicMock(
+            side_effect=[
+                MagicMock(
+                    **{
+                        "execute": AsyncMock(side_effect=RuntimeError("write failed")),
+                        "xgroup_delconsumer": MagicMock(),
+                    }
+                )
+            ]
+        )
+        with caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"):
+            deleted = await s._cleanup_stale_consumers(client, page_size=1)
+        assert deleted == 0
+        assert any("failed to delete a page" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_maintenance_drains_pending_before_cleanup(self) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        s._maintenance_active = True
+        order: list[str] = []
+
+        async def drain(client: Any) -> None:
+            order.append("drain")
+
+        async def clean(client: Any) -> int:
+            order.append("cleanup")
+            return 0
+
+        with (
+            patch.object(s, "_drain_pending_entries", side_effect=drain),
+            patch.object(s, "_cleanup_stale_consumers", side_effect=clean),
+        ):
+            await s._maintain_consumer_group(MagicMock())
+        assert order == ["drain", "cleanup"]
+        assert s._maintenance_active is False
+
+    @pytest.mark.asyncio
+    async def test_maintenance_xinfo_timeout_is_logged_and_clears_active(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A slow/failing XINFO must not leave the read loop's sweep disabled."""
+        s = _make_subscriber(consumer_name="akosha-current")
+        s._maintenance_active = True
+        with (
+            patch.object(s, "_drain_pending_entries", AsyncMock()),
+            patch.object(
+                s,
+                "_cleanup_stale_consumers",
+                AsyncMock(side_effect=TimeoutError("Timeout reading from socket")),
+            ),
+            caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"),
+        ):
+            await s._maintain_consumer_group(MagicMock())
+        assert s._maintenance_active is False
+        assert any("consumer maintenance failed" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_the_reclaim_sweep_is_skipped_while_maintenance_is_active(
+        self,
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        s._maintenance_active = True
+        with patch.object(s, "_retry_pending", AsyncMock(return_value=True)) as retry:
+            await s._maybe_retry_pending(MagicMock())
+        retry.assert_not_awaited()
+        s._maintenance_active = False
+        with patch.object(s, "_retry_pending", AsyncMock(return_value=True)) as retry:
+            await s._maybe_retry_pending(MagicMock())
+        retry.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_drain_warns_when_the_page_cap_is_reached(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _FakeRedisClient()
+        client.xautoclaim = AsyncMock(
+            side_effect=[
+                ["10-0", [], []],
+                ["20-0", [], []],
+                ["30-0", [], []],
+            ]
+        )
+        with (
+            patch("akosha.ingestion.bodai_event_subscriber.PENDING_DRAIN_MAX_PAGES", 2),
+            caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"),
+        ):
+            await s._drain_pending_entries(client)
+        assert client.xautoclaim.await_count == 2
+        assert any("pending drain stopped after 2 pages" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_drain_warns_when_xautoclaim_fails(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        client = _FakeRedisClient()
+        client.xautoclaim = AsyncMock(side_effect=RuntimeError("connection reset"))
+        with caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"):
+            await s._drain_pending_entries(client)
+        assert client.xautoclaim.await_count == 1
+        assert any("pending drain stopped early" in rec.message for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_drain_pages_until_the_cursor_wraps(self) -> None:
+        s = _make_subscriber(consumer_name="akosha-current")
+        s._consumer_name = "akosha-current"
+        client = _FakeRedisClient()
+        client.xautoclaim = AsyncMock(
+            side_effect=[
+                ["10-0", [], []],
+                ["20-0", [], []],
+                ["0-0", [], []],
+            ]
+        )
+        await s._drain_pending_entries(client)
+        assert client.xautoclaim.await_count == 3
+        starts = [c.kwargs["start_id"] for c in client.xautoclaim.await_args_list]
+        assert starts == ["0-0", "10-0", "20-0"]
+
+    @pytest.mark.asyncio
+    async def test_stop_cancels_the_maintenance_task(self) -> None:
+        s = _make_subscriber()
+
+        async def _maintenance() -> None:
+            await asyncio.sleep(60)
+
+        task = asyncio.create_task(_maintenance())
+        s._maintenance_task = task
+        await asyncio.sleep(0)
+        await s.stop()
+        assert s._maintenance_task is None
+        assert task.cancelled()
 
 
 class TestTheReplayGateProvesTheIdentity:

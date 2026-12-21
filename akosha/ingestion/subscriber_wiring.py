@@ -120,6 +120,26 @@ def build_event_subscribers(
     )
 
 
+def _subscriber_running(subscriber: Any) -> bool:
+    """Read the actual running state of the subscriber stack.
+
+    ``WebSocketInvocationsSubscriber`` is an orchestrator: the read loop
+    that does the work lives on its inner ``bodai_subscriber``. Prefer
+    the inner subscriber's live boolean when one is present, and fall
+    back to the stack's own attribute for simpler test doubles.
+
+    Note: the MCP server stores the result of ``start_event_subscriber``
+    once at lifespan startup, so the health flag is still a startup
+    snapshot unless that caller re-reads this state per health request.
+    """
+    inner = getattr(subscriber, "_bodai_subscriber", None)
+    if inner is not None:
+        inner_running = getattr(inner, "running", None)
+        if isinstance(inner_running, bool):
+            return inner_running
+    return bool(getattr(subscriber, "running", False))
+
+
 async def start_event_subscriber(subscriber: Any | None) -> bool:
     """Start the subscriber stack, reporting whether it is running.
 
@@ -135,7 +155,7 @@ async def start_event_subscriber(subscriber: Any | None) -> bool:
     except Exception as exc:
         logger.warning("Event subscriber start failed (%s)", exc)
         return False
-    running = bool(getattr(subscriber, "running", False))
+    running = _subscriber_running(subscriber)
     if not running:
         logger.warning(
             "Event subscriber did not start (source=%s); the conversations "
