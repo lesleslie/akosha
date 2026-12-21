@@ -269,3 +269,25 @@ async def test_empty_metrics_feed_is_warming_up(store: HotStore) -> None:
     healthy, status, _codes = is_healthy(state, halflife_seconds=300)
     assert not healthy
     assert status.value == "warming_up"
+
+
+@pytest.mark.asyncio
+async def test_missing_metrics_substrate_table_is_a_valid_empty_state(
+    store: HotStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing metrics_substrate table is zero persisted rows, not an error.
+
+    ``count_metrics_points`` documents a missing table (older oneiric without
+    the metrics substrate DDL) as a valid empty state; /health must not log a
+    warning or count a read error on every probe for it.
+    """
+    store.conn.execute("DROP TABLE IF EXISTS metrics_substrate")
+
+    with caplog.at_level(logging.WARNING, logger="akosha.mcp.server"):
+        state = await _metrics_feed_state(_metrics_receiver(), store)
+
+    assert state.entities_count == 0
+    assert state.errors_total == 0
+    assert state.last_error_at is None
+    assert "metrics_feed count query failed" not in caplog.text

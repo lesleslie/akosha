@@ -77,6 +77,22 @@ AGGREGATED_DATA_FEED_NAMES: Final[tuple[str, ...]] = (
     "metrics_feed",
 )
 
+#: Prefix of the actionable ``RuntimeError`` raised by ``WarmStore.initialize()``
+#: when an existing non-empty warm database has an embedding-width mismatch.
+_WARM_SCHEMA_MISMATCH_PREFIX: Final = "WarmStore: schema mismatch at"
+
+
+def _is_warm_schema_mismatch(exc: BaseException) -> bool:
+    """Return True when ``exc`` is WarmStore's non-empty schema-width mismatch.
+
+    ``WarmStore.initialize()`` raises this RuntimeError when the on-disk
+    ``conversations`` table has rows at a different embedding width than the
+    configured schema. That is a configuration/rollback signal, not an
+    optional warm-tier outage: the lifespan must not downgrade it to a
+    warning and continue with aging disabled.
+    """
+    return isinstance(exc, RuntimeError) and _WARM_SCHEMA_MISMATCH_PREFIX in str(exc)
+
 
 def feed_is_stalled(*, cycles_total: int, entities_count: int) -> bool:
     """Whether a feed has cycled repeatedly without ever producing a row.
@@ -400,8 +416,8 @@ _kg_refresh_errors: int = 0
 _kg_refresh_last_error_at: float | None = None
 # Phase 2 (REQ-FEED-002): AgingService cron lifecycle. ``_aging_task``
 # is the lifespan-owned background coroutine that periodically migrates
-# aged records from HotStore to WarmStore so the mcp_tool_call feed
-# doesn't grow the hot tier without bound. The module-level cycle/
+# aged records from HotStore to WarmStore so the span and memory streams
+# don't grow the hot tier without bound. The module-level cycle/
 # error/last_run_at counters mirror the kg_refresh pattern so the
 # /health ``aging_feed`` can surface them via HealthFeedState.
 _aging_task: asyncio.Task[None] | None = None
@@ -608,6 +624,18 @@ def _record_feed_read_error(feed_name: str, exc: Exception) -> float:
     return time.time()
 
 
+def _is_missing_table_error(exc: Exception, table_name: str) -> bool:
+    """Return True when a query failed because ``table_name`` does not exist.
+
+    ``count_metrics_points`` documents a missing ``metrics_substrate`` table
+    as the valid "no metrics persisted" state on an older oneiric release,
+    not as a health-feed outage. The caller treats this as an empty feed
+    without logging or counting a read error on every probe.
+    """
+    message = str(exc).lower()
+    return table_name.lower() in message and ("does not exist" in message or "not found" in message)
+
+
 async def _metrics_feed_state(receiver: Any, hot_store: Any) -> HealthFeedState:
     """The metric path's /health feed state, read from live producer state.
 
@@ -644,7 +672,12 @@ async def _metrics_feed_state(receiver: Any, hot_store: Any) -> HealthFeedState:
 
             entities_count = await count_metrics_points(hot_store)
     except Exception as exc:
-        read_error_at = _record_feed_read_error("metrics_feed", exc)
+        if _is_missing_table_error(exc, "metrics_substrate"):
+            # Valid empty state on an older oneiric without the metrics
+            # substrate DDL: zero persisted rows, not a feed read error.
+            entities_count = 0
+        else:
+            read_error_at = _record_feed_read_error("metrics_feed", exc)
     running = _receiver_is_running(receiver)
     cycles_total = _count_or_zero(getattr(receiver, "metrics_cycles_total", 0))
     errors_total = (
@@ -987,10 +1020,11 @@ async def _mcp_tool_call_feed_state(
             # report zero spans arriving while spans are in fact
             # landing -- a health feed that reports the opposite of
             # the truth.
+            from akosha.storage.aging import TASK_CLASS_MCP_TOOL_CALL
             from akosha.storage.span_query import SpanQuery
 
             mcp_tool_call_entities_count = await SpanQuery(hot_store).count_by_task_class(
-                "mcp_tool_call"
+                TASK_CLASS_MCP_TOOL_CALL
             )
     except Exception as exc:
         read_error_at = _record_feed_read_error("mcp_tool_call_feed", exc)
@@ -1036,10 +1070,10 @@ def _aging_feed_state(mcp_tool_call_entities_count: int) -> tuple[HealthFeedStat
     wire dict exposes the flag separately).
     """
     # Phase 2 (REQ-FEED-003): the AgingService cron migrates
-    # records from hot to warm; the feed's ``entities_count`` is
-    # the count of mcp_tool_call rows still in the hot store
-    # (aging itself doesn't grow the count — it migrates rows
-    # OUT of hot_store and INTO warm_store). The cycle counter
+    # records from hot to warm; the feed's ``entities_count`` mirrors
+    # the mcp_tool_call span count still in the hot store while the cron
+    # ages both span and memory task classes (aging itself doesn't grow
+    # the count — it migrates rows OUT of hot_store and INTO warm_store). The cycle counter
     # is the meaningful signal here: operators want to know
     # "did the aging cron run?", not "how many rows did it
     # produce?" — the pre-warm hook bumps ``cycles_total`` to
@@ -1057,6 +1091,37 @@ def _aging_feed_state(mcp_tool_call_entities_count: int) -> tuple[HealthFeedStat
         ingester_running=aging_running,
     )
     return aging_state, aging_running
+
+
+async def _migrate_aging_task_classes(
+    aging_service: Any,
+    cutoff_days: int,
+) -> tuple[int, int]:
+    """Run one hot->warm migration pass for every shared ``task_class``.
+
+    Span rows carry :data:`~akosha.storage.aging.TASK_CLASS_MCP_TOOL_CALL`
+    and Session-Buddy memory rows carry
+    :data:`~akosha.storage.aging.TASK_CLASS_SESSION_MEMORY`; both live in the
+    shared ``conversations`` table and must age on the same cron. Conversation
+    rows without a matching task class stay manual-opt-in (REQ-FEED-001).
+
+    Returns:
+        ``(records_migrated, errors)`` summed across every task class.
+    """
+    from akosha.storage.aging import (
+        TASK_CLASS_MCP_TOOL_CALL,
+        TASK_CLASS_SESSION_MEMORY,
+    )
+
+    migrated = 0
+    errors = 0
+    for task_class in (TASK_CLASS_MCP_TOOL_CALL, TASK_CLASS_SESSION_MEMORY):
+        stats = await aging_service.migrate_hot_to_warm(
+            cutoff_days=cutoff_days, task_class=task_class
+        )
+        migrated += int(getattr(stats, "records_migrated", 0) or 0)
+        errors += int(getattr(stats, "errors", 0) or 0)
+    return migrated, errors
 
 
 # ---------------------------------------------------------------------------
@@ -1796,837 +1861,870 @@ def create_app(mode: Any | None = None) -> FastMCP:
         # by ``initialize()``).
         set_shared_analytics_service(analytics_service)
 
-        # Initialize hot store using factory (Task 1.1a: wire PgvectorHotStore)
-        hot_store = await _lifespan_init_hot_store(create_hot_store)
+        try:
+            # Initialize hot store using factory (Task 1.1a: wire PgvectorHotStore)
+            hot_store = await _lifespan_init_hot_store(create_hot_store)
 
-        # ------------------------------------------------------------------
-        # v7 PR-A3: bind the OTLP receiver immediately after the substrate
-        # exists and before anything else touches the port.
-        #
-        # Order is not cosmetic:
-        #   - after ``hot_store.initialize()`` because ``receiver.start()``
-        #     asserts ``spans_substrate`` exists and raises
-        #     ``LifecycleError("spans_substrate_missing")`` otherwise. Bind
-        #     first and you get listeners that accept connections, return
-        #     200s, and store nothing — indistinguishable from working.
-        #   - before ``set_shared_hot_store`` below so a boot that cannot
-        #     bind fails before publishing a substrate nothing is writing to.
-        #   - before ``_apply_tool_profile`` so a tool that reports ingest
-        #     health during registration sees a live receiver.
-        #
-        # Binding is unconditional and not feature-flagged: the receiver owns
-        # the canonical :4317/:4318 per the v7 port-ownership decision in
-        # docs/decisions/2026-10-21-otel-substrate-port-ownership.md. A
-        # flag here would mean a config error silently un-owns the fleet's
-        # OTLP endpoint.
-        # ------------------------------------------------------------------
-        stop_event = asyncio.Event()
-        receiver = await _lifespan_start_otel_receiver(hot_store)
+            # ------------------------------------------------------------------
+            # v7 PR-A3: bind the OTLP receiver immediately after the substrate
+            # exists and before anything else touches the port.
+            #
+            # Order is not cosmetic:
+            #   - after ``hot_store.initialize()`` because ``receiver.start()``
+            #     asserts ``spans_substrate`` exists and raises
+            #     ``LifecycleError("spans_substrate_missing")`` otherwise. Bind
+            #     first and you get listeners that accept connections, return
+            #     200s, and store nothing — indistinguishable from working.
+            #   - before ``set_shared_hot_store`` below so a boot that cannot
+            #     bind fails before publishing a substrate nothing is writing to.
+            #   - before ``_apply_tool_profile`` so a tool that reports ingest
+            #     health during registration sees a live receiver.
+            #
+            # Binding is unconditional and not feature-flagged: the receiver owns
+            # the canonical :4317/:4318 per the v7 port-ownership decision in
+            # docs/decisions/2026-10-21-otel-substrate-port-ownership.md. A
+            # flag here would mean a config error silently un-owns the fleet's
+            # OTLP endpoint.
+            # ------------------------------------------------------------------
+            stop_event = asyncio.Event()
+            receiver = await _lifespan_start_otel_receiver(hot_store)
 
-        # Initialize cold storage if available
-        cold_storage = await _lifespan_init_cold_storage(mode_instance)
+            # Initialize cold storage if available
+            cold_storage = await _lifespan_init_cold_storage(mode_instance)
 
-        # Apply ToolProfile dispatch via the W0 helper from mcp-common 0.18.0.
-        #
-        # Replaces the legacy ``register_all_tools`` path (which read
-        # AKOSHA_TOOL_PROFILE directly and dispatched per-group manually).
-        # PROFILE_REGISTRATIONS routes the per-tier lists to per-group
-        # callables in REGISTRATION_MAP; AKOSHA_MANDATORY_GROUPS guarantees
-        # health probes are reachable from any profile tier.
-        from mcp_common.tools.dispatch import _apply_tool_profile
+            # Apply ToolProfile dispatch via the W0 helper from mcp-common 0.18.0.
+            #
+            # Replaces the legacy ``register_all_tools`` path (which read
+            # AKOSHA_TOOL_PROFILE directly and dispatched per-group manually).
+            # PROFILE_REGISTRATIONS routes the per-tier lists to per-group
+            # callables in REGISTRATION_MAP; AKOSHA_MANDATORY_GROUPS guarantees
+            # health probes are reachable from any profile tier.
+            from mcp_common.tools.dispatch import _apply_tool_profile
 
-        from akosha.mcp.tools.profiles import (
-            AKOSHA_MANDATORY_GROUPS,
-            PROFILE_REGISTRATIONS,
-            REGISTRATION_MAP,
-        )
-
-        # ------------------------------------------------------------------
-        # Wave 5: publish the lifespan-owned HotStore BEFORE the tool
-        # wrappers register so they reuse this instance instead of producing
-        # a fresh in-memory DuckDB database per call. Without this ordering
-        # (set_shared_hot_store AFTER _apply_tool_profile), the tool
-        # wrappers fall through to per-call construction in
-        # ``_try_create_hot_store()`` and see an empty database — the
-        # OtelTraceIngester and CodeGraphIngester write to THIS instance
-        # while ``query_local_traces`` / ``list_ingested_code_graphs``
-        # read from a DIFFERENT empty instance. Symptom surfaced during the
-        # trace-pipeline Phase 1.5 fix: ``local_traces_feed`` (kg_refresh)
-        # showed 27 entities but the same-query MCP tool returned 0.
-        # ------------------------------------------------------------------
-        set_shared_hot_store(hot_store)
-
-        # ------------------------------------------------------------------
-        # Wave 5: publish the lifespan-owned KnowledgeGraphBuilder so the
-        # ``register_akosha_group`` wrapper reuses it. Construct it once
-        # here so the periodic-refresh task (below) can write into the same
-        # instance the tools read from via ``akosha_get_graph_statistics``.
-        #
-        # ORDERING IS LOAD-BEARING — this MUST stay BEFORE
-        # ``_apply_tool_profile``. The tool groups are registered (and
-        # their closures capture the builder) during that call, and
-        # ``akosha/mcp/tools/group_registers.py`` resolves the builder via
-        # ``_get_shared_kg_builder() or KnowledgeGraphBuilder()``. When the
-        # shared builder is published afterwards, the registration-time
-        # lookup returns ``None`` and the OR-fallback captures an ORPHAN
-        # instance; the refresh task then writes into the lifespan's
-        # instance while ``akosha_get_graph_statistics`` / ``get_neighbors`` read
-        # the orphan — which is why the tool returned
-        # ``{"total_entities": 0, ...}`` forever even though the refresh
-        # loop had rows.
-        #
-        # This mirrors the HotStore ordering above exactly: both singletons
-        # must be published before the tool closures capture them.
-        # ------------------------------------------------------------------
-        from akosha.processing.knowledge_graph import KnowledgeGraphBuilder
-
-        kg_builder = KnowledgeGraphBuilder()
-        set_shared_kg_builder(kg_builder)
-        logger.info("Knowledge graph builder initialised (Wave 5)")
-
-        await _apply_tool_profile(
-            server,
-            profile_env_var="AKOSHA_TOOL_PROFILE",
-            registrations=cast("Any", PROFILE_REGISTRATIONS),
-            registration_map=REGISTRATION_MAP,
-            register_all_fn=None,
-            mandatory_groups=AKOSHA_MANDATORY_GROUPS,
-            essential_tool_names=set(),
-            discovery_fn=None,
-            yaml_loader=None,
-        )
-
-        # ------------------------------------------------------------------
-        # Wave 5: start the CodeGraphIngester so ingested code graphs land in
-        # the shared HotStore. The class has a complete start/stop/polling
-        # lifecycle that was never wired anywhere (see Wave-5 spec Appendix A,
-        # finding A.3). Polling interval defaults to 60s; opt-out via
-        # ``AKOSHA_SKIP_CODE_GRAPH_INGESTER=1`` for offline test suites.
-        # ------------------------------------------------------------------
-        await _lifespan_start_code_graph_ingester(hot_store)
-
-        # ------------------------------------------------------------------
-        # Start the event-subscriber stack: the ONLY producer of the
-        # ``conversations`` table in this process.
-        #
-        # This mirrors the wiring in ``akosha/main.py`` (the standalone
-        # FastAPI application) and uses the SAME helper module
-        # (``akosha.ingestion.subscriber_wiring``) so the two entry points
-        # cannot drift apart again.
-        #
-        # Before this, the subscriber existed ONLY in the standalone
-        # FastAPI app. The only Akosha process that actually runs is
-        # ``python -m akosha mcp start``, so the MCP process had NO
-        # producer: the kg_refresh loop read an empty ``conversations``
-        # table every cycle and the knowledge graph stayed empty forever.
-        #
-        # Config comes from the layered loader (``get_config()``), so the
-        # operator's ``~/.config/akosha/local.yaml`` overlay is honoured.
-        # The subscriber fails soft — an unreachable Redis leaves it
-        # not-running rather than taking the process down.
-        # ------------------------------------------------------------------
-        await _lifespan_start_event_subscriber(hot_store, is_lite_mode)
-
-        # ------------------------------------------------------------------
-        # Wave 6: start the OtelTraceIngester so spans from an OTLP/HTTP
-        # collector land in the shared HotStore (independent of the
-        # BodaiToolInvocationSubscriber's Redis feed). Mirrors the
-        # CodeGraphIngester block above.
-        #
-        # PR-A8: retired. The poller POSTs an empty JSON envelope to an
-        # OTLP/HTTP endpoint and expects spans back; no standard receiver
-        # answers that, so it has ingested nothing since the OTLP receiver
-        # took :4318. It is kept behind a settings flag rather than deleted so
-        # rollback stays a flag flip -- see below.
-        # ------------------------------------------------------------------
-        await _lifespan_start_otel_trace_ingester(hot_store, embedding_service)
-
-        # ------------------------------------------------------------------
-        # Wave 5: start the knowledge-graph periodic-refresh task. Every
-        # ``AKOSHA_KG_REFRESH_SECONDS`` (default 60), pull the most recent
-        # traces from HotStore and feed them to the kg_builder as
-        # ``conversation`` records. opt-out via
-        # ``AKOSHA_SKIP_KG_REFRESH=1``.
-        # ------------------------------------------------------------------
-        # ``_kg_refresh_*`` declared ``global`` at the top of this
-        # function; we do not redeclare them here.
-
-        async def _kg_refresh_loop() -> None:
-            global _kg_refresh_cycles, _kg_refresh_errors, _kg_refresh_last_error_at
-            try:
-                interval = float(os.getenv("AKOSHA_KG_REFRESH_SECONDS", "60"))
-            except ValueError:
-                interval = 60.0
-            while True:
-                try:
-                    # Phase 4 (2026-10-05 fix): bump cycles_total at the
-                    # START of each cycle (mirrors code_graph_ingester.py
-                    # and otel_ingester.py) so the aggregator's HNSW
-                    # hardening stops flagging knowledge_graph_feed as
-                    # ``broken-before-first-success`` during the first
-                    # 60s of uptime. The previous ``sleep(interval)``
-                    # before the increment meant fresh servers sat at
-                    # cycles=0 (DEGRADED) for one full interval — and
-                    # since mcp_tool_call_feed has its own per-task-class
-                    # counter, the aggregate stayed ``degraded`` and
-                    # /health returned 503 even after the AgingService
-                    # init failure was repaired. The fix matches the
-                    # OTel + code_graph processor pattern: count, sleep,
-                    # work, repeat.
-                    _kg_refresh_cycles += 1
-                    # Work runs immediately after the count, then we
-                    # sleep. This matches the OTel + code_graph processor
-                    # pattern (otel_ingester.py:156,
-                    # code_graph_ingester.py:129).
-                    # ``query_traces`` is the consumer API for traces landed
-                    # via the BodaiToolInvocationSubscriber. It returns
-                    # ``[]`` when the subscriber is disabled or no events
-                    # have arrived — both are valid empty-feed states; the
-                    # loop simply runs again next interval. ``query_traces``
-                    # is only on ``HotStore`` (DuckDB); the pgvector backend
-                    # has no equivalent, so we treat that case as an empty
-                    # feed and continue. The ``hasattr`` short-circuit keeps
-                    # the lifespan tests' MagicMock-based hot_store working
-                    # (they patch ``query_traces`` directly without going
-                    # through the isinstance chain).
-                    if isinstance(hot_store, HotStore) or hasattr(hot_store, "query_traces"):
-                        rows = await hot_store.query_traces(limit=100)  # ty: ignore[not-callable]
-                    else:
-                        rows = []
-                    for row in rows:
-                        try:
-                            entities = await kg_builder.extract_entities(row)
-                            edges = await kg_builder.extract_relationships(row, entities)
-                            await kg_builder.add_to_graph(entities, edges)
-                        except Exception as exc:
-                            _kg_refresh_errors += 1
-                            _kg_refresh_last_error_at = time.time()
-                            # WARNING, not DEBUG: this used to be swallowed
-                            # at DEBUG, which is why a per-row AttributeError
-                            # (metadata arriving as a JSON string) produced
-                            # 4850 consecutive "entities=0 edges=0" cycles
-                            # with nothing in the log at LOG_LEVEL=INFO.
-                            # A row that cannot be extracted is a broken
-                            # feed, not a debug detail.
-                            logger.warning("kg_builder per-row extract failed (%s)", exc)
-                    if rows:
-                        logger.info(
-                            "kg_refresh: cycle=%d rows=%d entities=%d edges=%d",
-                            _kg_refresh_cycles,
-                            len(rows),
-                            len(kg_builder.entities),
-                            len(kg_builder.edges),
-                        )
-                    # Phase 4 fix (2026-10-05): sleep at the END of the
-                    # cycle so the first cycle fires immediately rather than
-                    # after ``interval`` seconds. Same ordering as
-                    # code_graph_ingester.py:165 (count, work, sleep).
-                    await asyncio.sleep(interval)
-                except asyncio.CancelledError:
-                    logger.info(
-                        "kg_refresh loop cancelled after %d cycles (%d errors)",
-                        _kg_refresh_cycles,
-                        _kg_refresh_errors,
-                    )
-                    break
-                except Exception as exc:
-                    _kg_refresh_errors += 1
-                    _kg_refresh_last_error_at = time.time()
-                    logger.warning("kg_refresh loop iteration failed (%s); will retry", exc)
-
-        if not _env_truthy("AKOSHA_SKIP_KG_REFRESH"):
-            global _kg_refresh_task
-            _kg_refresh_task = asyncio.create_task(_kg_refresh_loop(), name="akosha.kg_refresh")
-            logger.info(
-                "kg_refresh task started (Wave 5, interval=%ss)",
-                os.getenv("AKOSHA_KG_REFRESH_SECONDS", "60"),
+            from akosha.mcp.tools.profiles import (
+                AKOSHA_MANDATORY_GROUPS,
+                PROFILE_REGISTRATIONS,
+                REGISTRATION_MAP,
             )
 
-        # ------------------------------------------------------------------
-        # Phase 2 (REQ-FEED-002/003/004): AgingService cron + pre-warm hook.
-        # One background task (analogous to ``_kg_refresh_loop``) ticks
-        # every ``AKOSHA_AGING_INTERVAL_SECONDS`` (default 3600s) and
-        # migrates records older than ``AKOSHA_AGING_CUTOFF_DAYS``
-        # (default 7) for the ``mcp_tool_call`` task_class only — the
-        # conversation stream keeps its manual-opt-in retention
-        # (REQ-FEED-001). Opt-out via ``AKOSHA_SKIP_AGING=1``.
-        #
-        # The AgingService needs a warm_store destination. The lifespan
-        # doesn't currently publish one (the kg_refresh / OTel pipelines
-        # write to hot_store only), so we instantiate a fresh warm_store
-        # via ``create_warm_store`` here. On failure we fall back to
-        # skip-aging rather than crash the lifespan — the warm tier is
-        # optional in the same sense cold_storage is.
-        # ------------------------------------------------------------------
-        aging_service: Any | None = None
-        # The warm store the aging service writes into. It is ALSO the
-        # source the cold exporter reads from, so it is held here (not
-        # scoped to the aging block) for the cold-export wiring below.
-        aging_warm_store: Any | None = None
-        # NB: ``_aging_cycles`` / ``_aging_errors`` / ``_aging_last_run_at``
-        # are declared ``global`` at the top of this function. Python's
-        # scope rules forbid a second ``global`` declaration after any
-        # assignment in the same function body, so we cannot redeclare
-        # them here even though it's the natural place.
-        if not _env_truthy("AKOSHA_SKIP_AGING"):
-            try:
-                from akosha.storage import create_warm_store
-                from akosha.storage.aging import AgingService
+            # ------------------------------------------------------------------
+            # Wave 5: publish the lifespan-owned HotStore BEFORE the tool
+            # wrappers register so they reuse this instance instead of producing
+            # a fresh in-memory DuckDB database per call. Without this ordering
+            # (set_shared_hot_store AFTER _apply_tool_profile), the tool
+            # wrappers fall through to per-call construction in
+            # ``_try_create_hot_store()`` and see an empty database — the
+            # OtelTraceIngester and CodeGraphIngester write to THIS instance
+            # while ``query_local_traces`` / ``list_ingested_code_graphs``
+            # read from a DIFFERENT empty instance. Symptom surfaced during the
+            # trace-pipeline Phase 1.5 fix: ``local_traces_feed`` (kg_refresh)
+            # showed 27 entities but the same-query MCP tool returned 0.
+            # ------------------------------------------------------------------
+            set_shared_hot_store(hot_store)
 
-                # The aging service is pinned to the DuckDB warm store on
-                # purpose. `AgingService` calls `warm_store.insert_batch(...)`
-                # and reads `warm_store.conn` (a DuckDB cursor), and
-                # `PgvectorWarmStore` implements neither — so handing it a
-                # pgvector store would break the batch migration path.
-                #
-                # `create_warm_store` honours its arguments exactly; the
-                # machine-local `AKOSHA__STORAGE__WARM_BACKEND` override is
-                # applied by `resolve_warm_store_config()`, the resolution
-                # step. So this explicit `duckdb-ssd` survives a machine
-                # that selected the pgvector warm tier.
-                #
-                # This is NOT the same store as `AkoshaApplication.warm_store`
-                # (which serves aged-vector queries and CAN be pgvector).
-                # Aged records land in the DuckDB warm store.
-                #
-                # DuckDB-ssd backend always returns WarmStore; cast the
-                # ``create_warm_store`` union to narrow the type for ty.
-                aging_warm_store = cast("WarmStore", create_warm_store(backend="duckdb-ssd"))
-                await aging_warm_store.initialize()
-                # The warm tier gets its own log file, so the two tiers'
-                # statements do not interleave. See
-                # akosha.storage.duckdb_query_log.
-                apply_query_log(getattr(aging_warm_store, "conn", None), "warm")
-                aging_service = AgingService(hot_store=hot_store, warm_store=aging_warm_store)
-                logger.info(
-                    "AgingService initialized (warm_store=%s)", type(aging_warm_store).__name__
-                )
-            except Exception as exc:
-                logger.warning(
-                    "AgingService init failed (%s); mcp_tool_call feed "
-                    "retention will not run until the next lifespan restart",
-                    exc,
-                )
-                aging_service = None
+            # ------------------------------------------------------------------
+            # Wave 5: publish the lifespan-owned KnowledgeGraphBuilder so the
+            # ``register_akosha_group`` wrapper reuses it. Construct it once
+            # here so the periodic-refresh task (below) can write into the same
+            # instance the tools read from via ``akosha_get_graph_statistics``.
+            #
+            # ORDERING IS LOAD-BEARING — this MUST stay BEFORE
+            # ``_apply_tool_profile``. The tool groups are registered (and
+            # their closures capture the builder) during that call, and
+            # ``akosha/mcp/tools/group_registers.py`` resolves the builder via
+            # ``_get_shared_kg_builder() or KnowledgeGraphBuilder()``. When the
+            # shared builder is published afterwards, the registration-time
+            # lookup returns ``None`` and the OR-fallback captures an ORPHAN
+            # instance; the refresh task then writes into the lifespan's
+            # instance while ``akosha_get_graph_statistics`` / ``get_neighbors`` read
+            # the orphan — which is why the tool returned
+            # ``{"total_entities": 0, ...}`` forever even though the refresh
+            # loop had rows.
+            #
+            # This mirrors the HotStore ordering above exactly: both singletons
+            # must be published before the tool closures capture them.
+            # ------------------------------------------------------------------
+            from akosha.processing.knowledge_graph import KnowledgeGraphBuilder
 
-        async def _aging_loop() -> None:
-            global _aging_cycles, _aging_errors, _aging_last_run_at
-            if aging_service is None:  # type guard for the type checker
-                return
-            try:
-                interval = float(os.getenv("AKOSHA_AGING_INTERVAL_SECONDS", "3600"))
-            except ValueError:
-                interval = 3600.0
-            try:
-                cutoff_days = int(os.getenv("AKOSHA_AGING_CUTOFF_DAYS", "7"))
-            except ValueError:
-                cutoff_days = 7
-            while True:
+            kg_builder = KnowledgeGraphBuilder()
+            set_shared_kg_builder(kg_builder)
+            logger.info("Knowledge graph builder initialised (Wave 5)")
+
+            await _apply_tool_profile(
+                server,
+                profile_env_var="AKOSHA_TOOL_PROFILE",
+                registrations=cast("Any", PROFILE_REGISTRATIONS),
+                registration_map=REGISTRATION_MAP,
+                register_all_fn=None,
+                mandatory_groups=AKOSHA_MANDATORY_GROUPS,
+                essential_tool_names=set(),
+                discovery_fn=None,
+                yaml_loader=None,
+            )
+
+            # ------------------------------------------------------------------
+            # Wave 5: start the CodeGraphIngester so ingested code graphs land in
+            # the shared HotStore. The class has a complete start/stop/polling
+            # lifecycle that was never wired anywhere (see Wave-5 spec Appendix A,
+            # finding A.3). Polling interval defaults to 60s; opt-out via
+            # ``AKOSHA_SKIP_CODE_GRAPH_INGESTER=1`` for offline test suites.
+            # ------------------------------------------------------------------
+            await _lifespan_start_code_graph_ingester(hot_store)
+
+            # ------------------------------------------------------------------
+            # Start the event-subscriber stack: the ONLY producer of the
+            # ``conversations`` table in this process.
+            #
+            # This mirrors the wiring in ``akosha/main.py`` (the standalone
+            # FastAPI application) and uses the SAME helper module
+            # (``akosha.ingestion.subscriber_wiring``) so the two entry points
+            # cannot drift apart again.
+            #
+            # Before this, the subscriber existed ONLY in the standalone
+            # FastAPI app. The only Akosha process that actually runs is
+            # ``python -m akosha mcp start``, so the MCP process had NO
+            # producer: the kg_refresh loop read an empty ``conversations``
+            # table every cycle and the knowledge graph stayed empty forever.
+            #
+            # Config comes from the layered loader (``get_config()``), so the
+            # operator's ``~/.config/akosha/local.yaml`` overlay is honoured.
+            # The subscriber fails soft — an unreachable Redis leaves it
+            # not-running rather than taking the process down.
+            # ------------------------------------------------------------------
+            await _lifespan_start_event_subscriber(hot_store, is_lite_mode)
+
+            # ------------------------------------------------------------------
+            # Wave 6: start the OtelTraceIngester so spans from an OTLP/HTTP
+            # collector land in the shared HotStore (independent of the
+            # BodaiToolInvocationSubscriber's Redis feed). Mirrors the
+            # CodeGraphIngester block above.
+            #
+            # PR-A8: retired. The poller POSTs an empty JSON envelope to an
+            # OTLP/HTTP endpoint and expects spans back; no standard receiver
+            # answers that, so it has ingested nothing since the OTLP receiver
+            # took :4318. It is kept behind a settings flag rather than deleted so
+            # rollback stays a flag flip -- see below.
+            # ------------------------------------------------------------------
+            await _lifespan_start_otel_trace_ingester(hot_store, embedding_service)
+
+            # ------------------------------------------------------------------
+            # Wave 5: start the knowledge-graph periodic-refresh task. Every
+            # ``AKOSHA_KG_REFRESH_SECONDS`` (default 60), pull the most recent
+            # traces from HotStore and feed them to the kg_builder as
+            # ``conversation`` records. opt-out via
+            # ``AKOSHA_SKIP_KG_REFRESH=1``.
+            # ------------------------------------------------------------------
+            # ``_kg_refresh_*`` declared ``global`` at the top of this
+            # function; we do not redeclare them here.
+
+            async def _kg_refresh_loop() -> None:
+                global _kg_refresh_cycles, _kg_refresh_errors, _kg_refresh_last_error_at
                 try:
-                    await asyncio.sleep(interval)
-                    _aging_cycles += 1
-                    stats = await aging_service.migrate_hot_to_warm(
-                        cutoff_days=cutoff_days, task_class="mcp_tool_call"
+                    interval = float(os.getenv("AKOSHA_KG_REFRESH_SECONDS", "60"))
+                except ValueError:
+                    interval = 60.0
+                while True:
+                    try:
+                        # Phase 4 (2026-10-05 fix): bump cycles_total at the
+                        # START of each cycle (mirrors code_graph_ingester.py
+                        # and otel_ingester.py) so the aggregator's HNSW
+                        # hardening stops flagging knowledge_graph_feed as
+                        # ``broken-before-first-success`` during the first
+                        # 60s of uptime. The previous ``sleep(interval)``
+                        # before the increment meant fresh servers sat at
+                        # cycles=0 (DEGRADED) for one full interval — and
+                        # since mcp_tool_call_feed has its own per-task-class
+                        # counter, the aggregate stayed ``degraded`` and
+                        # /health returned 503 even after the AgingService
+                        # init failure was repaired. The fix matches the
+                        # OTel + code_graph processor pattern: count, sleep,
+                        # work, repeat.
+                        _kg_refresh_cycles += 1
+                        # Work runs immediately after the count, then we
+                        # sleep. This matches the OTel + code_graph processor
+                        # pattern (otel_ingester.py:156,
+                        # code_graph_ingester.py:129).
+                        # ``query_traces`` is the consumer API for traces landed
+                        # via the BodaiToolInvocationSubscriber. It returns
+                        # ``[]`` when the subscriber is disabled or no events
+                        # have arrived — both are valid empty-feed states; the
+                        # loop simply runs again next interval. ``query_traces``
+                        # is only on ``HotStore`` (DuckDB); the pgvector backend
+                        # has no equivalent, so we treat that case as an empty
+                        # feed and continue. The ``hasattr`` short-circuit keeps
+                        # the lifespan tests' MagicMock-based hot_store working
+                        # (they patch ``query_traces`` directly without going
+                        # through the isinstance chain).
+                        if isinstance(hot_store, HotStore) or hasattr(hot_store, "query_traces"):
+                            rows = await hot_store.query_traces(limit=100)  # ty: ignore[not-callable]
+                        else:
+                            rows = []
+                        for row in rows:
+                            try:
+                                entities = await kg_builder.extract_entities(row)
+                                edges = await kg_builder.extract_relationships(row, entities)
+                                await kg_builder.add_to_graph(entities, edges)
+                            except Exception as exc:
+                                _kg_refresh_errors += 1
+                                _kg_refresh_last_error_at = time.time()
+                                # WARNING, not DEBUG: this used to be swallowed
+                                # at DEBUG, which is why a per-row AttributeError
+                                # (metadata arriving as a JSON string) produced
+                                # 4850 consecutive "entities=0 edges=0" cycles
+                                # with nothing in the log at LOG_LEVEL=INFO.
+                                # A row that cannot be extracted is a broken
+                                # feed, not a debug detail.
+                                logger.warning("kg_builder per-row extract failed (%s)", exc)
+                        if rows:
+                            logger.info(
+                                "kg_refresh: cycle=%d rows=%d entities=%d edges=%d",
+                                _kg_refresh_cycles,
+                                len(rows),
+                                len(kg_builder.entities),
+                                len(kg_builder.edges),
+                            )
+                        # Phase 4 fix (2026-10-05): sleep at the END of the
+                        # cycle so the first cycle fires immediately rather than
+                        # after ``interval`` seconds. Same ordering as
+                        # code_graph_ingester.py:165 (count, work, sleep).
+                        await asyncio.sleep(interval)
+                    except asyncio.CancelledError:
+                        logger.info(
+                            "kg_refresh loop cancelled after %d cycles (%d errors)",
+                            _kg_refresh_cycles,
+                            _kg_refresh_errors,
+                        )
+                        break
+                    except Exception as exc:
+                        _kg_refresh_errors += 1
+                        _kg_refresh_last_error_at = time.time()
+                        logger.warning("kg_refresh loop iteration failed (%s); will retry", exc)
+
+            if not _env_truthy("AKOSHA_SKIP_KG_REFRESH"):
+                global _kg_refresh_task
+                _kg_refresh_task = asyncio.create_task(_kg_refresh_loop(), name="akosha.kg_refresh")
+                logger.info(
+                    "kg_refresh task started (Wave 5, interval=%ss)",
+                    os.getenv("AKOSHA_KG_REFRESH_SECONDS", "60"),
+                )
+
+            # ------------------------------------------------------------------
+            # Phase 2 (REQ-FEED-002/003/004): AgingService cron + pre-warm hook.
+            # One background task (analogous to ``_kg_refresh_loop``) ticks
+            # every ``AKOSHA_AGING_INTERVAL_SECONDS`` (default 3600s) and
+            # migrates records older than ``AKOSHA_AGING_CUTOFF_DAYS``
+            # (default 7) for both the ``mcp_tool_call`` span task_class and the
+            # ``session_memory`` memory task_class — conversation rows without a
+            # matching task_class keep their manual-opt-in retention
+            # (REQ-FEED-001). Opt-out via ``AKOSHA_SKIP_AGING=1``.
+            #
+            # The AgingService needs a warm_store destination. The lifespan
+            # doesn't currently publish one (the kg_refresh / OTel pipelines
+            # write to hot_store only), so we instantiate a fresh warm_store
+            # via ``create_warm_store`` here. On failure we fall back to
+            # skip-aging rather than crash the lifespan — the warm tier is
+            # optional in the same sense cold_storage is.
+            # ------------------------------------------------------------------
+            aging_service: Any | None = None
+            # The warm store the aging service writes into. It is ALSO the
+            # source the cold exporter reads from, so it is held here (not
+            # scoped to the aging block) for the cold-export wiring below.
+            aging_warm_store: Any | None = None
+            # NB: ``_aging_cycles`` / ``_aging_errors`` / ``_aging_last_run_at``
+            # are declared ``global`` at the top of this function. Python's
+            # scope rules forbid a second ``global`` declaration after any
+            # assignment in the same function body, so we cannot redeclare
+            # them here even though it's the natural place.
+            if not _env_truthy("AKOSHA_SKIP_AGING"):
+                try:
+                    from akosha.processing.embedding_dim import resolve_embedding_dim
+                    from akosha.storage import create_warm_store
+                    from akosha.storage.aging import AgingService
+
+                    # The aging service is pinned to the DuckDB warm store on
+                    # purpose. `AgingService` calls `warm_store.insert_batch(...)`
+                    # and reads `warm_store.conn` (a DuckDB cursor), and
+                    # `PgvectorWarmStore` implements neither — so handing it a
+                    # pgvector store would break the batch migration path.
+                    #
+                    # `create_warm_store` honours its arguments exactly; the
+                    # machine-local `AKOSHA__STORAGE__WARM_BACKEND` override is
+                    # applied by `resolve_warm_store_config()`, the resolution
+                    # step. So this explicit `duckdb-ssd` survives a machine
+                    # that selected the pgvector warm tier.
+                    #
+                    # This is NOT the same store as `AkoshaApplication.warm_store`
+                    # (which serves aged-vector queries and CAN be pgvector).
+                    # Aged records land in the DuckDB warm store.
+                    #
+                    # DuckDB-ssd backend always returns WarmStore; cast the
+                    # ``create_warm_store`` union to narrow the type for ty.
+                    warm_embedding_dim = resolve_embedding_dim(embedding_service)
+                    aging_warm_store = cast(
+                        "WarmStore",
+                        create_warm_store(
+                            backend="duckdb-ssd",
+                            embedding_dimension=warm_embedding_dim,
+                        ),
                     )
+                    await aging_warm_store.initialize()
+                    # The warm tier gets its own log file, so the two tiers'
+                    # statements do not interleave. See
+                    # akosha.storage.duckdb_query_log.
+                    apply_query_log(getattr(aging_warm_store, "conn", None), "warm")
+                    aging_service = AgingService(hot_store=hot_store, warm_store=aging_warm_store)
+                    logger.info(
+                        "AgingService initialized (warm_store=%s, embedding_dim=%d)",
+                        type(aging_warm_store).__name__,
+                        warm_embedding_dim,
+                    )
+                except Exception as exc:
+                    aging_warm_store = None
+                    aging_service = None
+                    if _is_warm_schema_mismatch(exc):
+                        # Non-empty warm schema at the wrong width is a rollback
+                        # signal: fail startup instead of silently disabling the
+                        # aging and cold-export tiers.
+                        logger.error("AgingService warm store schema mismatch: %s", exc)
+                        raise
+                    logger.warning(
+                        "AgingService init failed (%s); mcp_tool_call and "
+                        "session_memory feed retention will not run until the next "
+                        "lifespan restart",
+                        exc,
+                    )
+
+            async def _aging_loop() -> None:
+                global _aging_cycles, _aging_errors, _aging_last_run_at
+                if aging_service is None:  # type guard for the type checker
+                    return
+                try:
+                    interval = float(os.getenv("AKOSHA_AGING_INTERVAL_SECONDS", "3600"))
+                except ValueError:
+                    interval = 3600.0
+                try:
+                    cutoff_days = int(os.getenv("AKOSHA_AGING_CUTOFF_DAYS", "7"))
+                except ValueError:
+                    cutoff_days = 7
+                while True:
+                    try:
+                        await asyncio.sleep(interval)
+                        _aging_cycles += 1
+                        migrated, errors = await _migrate_aging_task_classes(
+                            aging_service, cutoff_days
+                        )
+                        _aging_last_run_at = time.time()
+                        logger.info(
+                            "aging cycle=%d cutoff=%dd records_migrated=%d errors=%d",
+                            _aging_cycles,
+                            cutoff_days,
+                            migrated,
+                            errors,
+                        )
+                    except asyncio.CancelledError:
+                        logger.info(
+                            "aging loop cancelled after %d cycles (%d errors)",
+                            _aging_cycles,
+                            _aging_errors,
+                        )
+                        break
+                    except Exception as exc:
+                        _aging_errors += 1
+                        _aging_last_run_at = time.time()
+                        logger.warning("aging loop iteration failed (%s); will retry", exc)
+
+            if not _env_truthy("AKOSHA_SKIP_AGING") and aging_service is not None:
+                global _aging_task
+                _aging_task = asyncio.create_task(_aging_loop(), name="akosha.aging")
+                logger.info(
+                    # %s for both: os.getenv returns str. The cutoff slot was %d,
+                    # which raises TypeError ("a real number is required, not str")
+                    # on every startup where AgingService initialises successfully.
+                    # It went unnoticed because this line was unreachable in tests --
+                    # aging_service was always None, since `akosha doctor` had left a
+                    # directory at the warm.db path and init failed first.
+                    "aging task started (Phase 2 REQ-FEED-002, interval=%ss, cutoff=%ss)",
+                    os.getenv("AKOSHA_AGING_INTERVAL_SECONDS", "3600"),
+                    os.getenv("AKOSHA_AGING_CUTOFF_DAYS", "7"),
+                )
+                # Pre-warm (REQ-FEED-004): run one migration cycle synchronously
+                # before yielding so /health shows ``aging_feed.cycles_total >= 1``
+                # within 60s of Akosha boot, regardless of the cron interval.
+                # Without this the aggregator's warming_up predicate stays true
+                # for up to ``AKOSHA_AGING_INTERVAL_SECONDS`` after boot,
+                # which the launchd wrapper's 60s healthcheck window can't tolerate.
+                # Use the lifespan-bound hot_store (NOT a fresh one) so the
+                # pre-warm runs against the same DB the rest of the lifespan
+                # uses — a fresh instance would see an empty table and the
+                # pre-warm would no-op.
+                try:
+                    cutoff_days = int(os.getenv("AKOSHA_AGING_CUTOFF_DAYS", "7"))
+                except ValueError:
+                    cutoff_days = 7
+                # ``_aging_cycles`` / ``_aging_errors`` / ``_aging_last_run_at``
+                # are declared ``global`` at the top of this function; we
+                # cannot redeclare them here (Python forbids a second
+                # ``global`` declaration after assignments in the same
+                # function body).
+                try:
+                    migrated, errors = await _migrate_aging_task_classes(aging_service, cutoff_days)
+                    _aging_cycles += 1
                     _aging_last_run_at = time.time()
                     logger.info(
-                        "aging cycle=%d cutoff=%dd records_migrated=%d errors=%d",
-                        _aging_cycles,
+                        "aging pre-warm cycle=1 cutoff=%dd records_migrated=%d errors=%d",
                         cutoff_days,
-                        stats.records_migrated,
-                        stats.errors,
+                        migrated,
+                        errors,
                     )
-                except asyncio.CancelledError:
-                    logger.info(
-                        "aging loop cancelled after %d cycles (%d errors)",
-                        _aging_cycles,
-                        _aging_errors,
-                    )
-                    break
                 except Exception as exc:
                     _aging_errors += 1
-                    _aging_last_run_at = time.time()
-                    logger.warning("aging loop iteration failed (%s); will retry", exc)
+                    logger.warning("aging pre-warm failed (%s)", exc)
 
-        if not _env_truthy("AKOSHA_SKIP_AGING") and aging_service is not None:
-            global _aging_task
-            _aging_task = asyncio.create_task(_aging_loop(), name="akosha.aging")
-            logger.info(
-                # %s for both: os.getenv returns str. The cutoff slot was %d,
-                # which raises TypeError ("a real number is required, not str")
-                # on every startup where AgingService initialises successfully.
-                # It went unnoticed because this line was unreachable in tests --
-                # aging_service was always None, since `akosha doctor` had left a
-                # directory at the warm.db path and init failed first.
-                "aging task started (Phase 2 REQ-FEED-002, interval=%ss, cutoff=%ss)",
-                os.getenv("AKOSHA_AGING_INTERVAL_SECONDS", "3600"),
-                os.getenv("AKOSHA_AGING_CUTOFF_DAYS", "7"),
-            )
-            # Pre-warm (REQ-FEED-004): run one migration cycle synchronously
-            # before yielding so /health shows ``aging_feed.cycles_total >= 1``
-            # within 60s of Akosha boot, regardless of the cron interval.
-            # Without this the aggregator's warming_up predicate stays true
-            # for up to ``AKOSHA_AGING_INTERVAL_SECONDS`` after boot,
-            # which the launchd wrapper's 60s healthcheck window can't tolerate.
-            # Use the lifespan-bound hot_store (NOT a fresh one) so the
-            # pre-warm runs against the same DB the rest of the lifespan
-            # uses — a fresh instance would see an empty table and the
-            # pre-warm would no-op.
-            try:
-                cutoff_days = int(os.getenv("AKOSHA_AGING_CUTOFF_DAYS", "7"))
-            except ValueError:
-                cutoff_days = 7
-            # ``_aging_cycles`` / ``_aging_errors`` / ``_aging_last_run_at``
-            # are declared ``global`` at the top of this function; we
-            # cannot redeclare them here (Python forbids a second
-            # ``global`` declaration after assignments in the same
-            # function body).
-            try:
-                stats = await aging_service.migrate_hot_to_warm(
-                    cutoff_days=cutoff_days, task_class="mcp_tool_call"
+            # ------------------------------------------------------------------
+            # Cold tier (F5): the warm->cold export cron.
+            # The cold tier is Parquet batches in object storage. Until this
+            # loop existed, ``ColdStore.export_batch`` -- the only producer of
+            # a cold object -- had no production caller, so the tier was
+            # reachable but not writable.
+            #
+            # The exporter reads the SAME warm store the aging service writes
+            # into: a second ``duckdb.connect()`` on the same file from the
+            # same process would fail on the file lock.
+            #
+            # It runs only when BOTH tiers exist. Lite mode has no cold store;
+            # ``AKOSHA_SKIP_AGING=1`` leaves no warm store. Either way the
+            # tier chain stops where the operator asked it to.
+            # ------------------------------------------------------------------
+            cold_exporter = await _lifespan_init_cold_exporter(cold_storage, aging_warm_store)
+
+            await _lifespan_start_cold_export_task(cold_exporter)
+
+            # ------------------------------------------------------------------
+            # Phase 1.5 + Phase 1: load (or generate + persist) the signing
+            # keypair and build the lifespan-owned SignerFeedState (which
+            # now bundles the SkillsSigner for Phase 1 akosha_get_skill responses).
+            # This MUST happen BEFORE the health probe is defined — the probe
+            # closes over ``signer_feed_state`` as its single source of truth
+            # (no module globals; see the module-level comment above).
+            # Without persistence, every restart produces a fresh
+            # ``key_id`` and breaks all previously installed Skills (review
+            # R2-H1). The parameterless init_signer_feed_state() helper
+            # matches the other Bodai servers so Phase 2's installer and any
+            # future Phase 3+ caller can use one helper API across the
+            # ecosystem.
+            # ------------------------------------------------------------------
+            signer_feed_state = _lifespan_init_signer_feed_state()
+
+            # Register a default health probe that surfaces the state of every
+            # in-process data feed. Phase 4: body delegates per-feed evaluation
+            # to ``mcp_common.health.aggregator.aggregate_feed_states`` (plan §5).
+            # The aggregator rolls the four data feeds up into a worst-case
+            # ``status`` + per-feed verdicts (healthy/warming_up/degraded/failed);
+            # the route handler uses that top-level status to decide 200 vs 503.
+            # Infrastructure checks (hot_store, embeddings, cold_storage) sit
+            # alongside as before — they're not "data feeds" in the aggregator
+            # sense and don't fit the HealthFeedState shape.
+            async def _default_health_probe() -> dict[str, dict[str, Any]]:
+                """Probe every data feed the MCP server depends on.
+
+                Phase 4: per-feed evaluation lives in
+                :func:`mcp_common.health.aggregator.aggregate_feed_states`.
+                Each data feed (code_graphs, knowledge_graph, local_traces,
+                skills_signer) is reduced to a :class:`HealthFeedState`
+                snapshot from live producer state; the aggregator rolls them
+                up into a worst-case ``status`` + per-feed verdicts.
+                Infrastructure checks (hot_store, embeddings, cold_storage)
+                sit alongside as before — they don't fit the HealthFeedState
+                shape so they stay inline.
+                """
+                from mcp_common.health.aggregator import aggregate_feed_states
+
+                from akosha.storage.aging import (
+                    TASK_CLASS_MCP_TOOL_CALL,
+                    TASK_CLASS_SESSION_MEMORY,
                 )
-                _aging_cycles += 1
-                _aging_last_run_at = time.time()
-                logger.info(
-                    "aging pre-warm cycle=1 cutoff=%dd records_migrated=%d",
-                    cutoff_days,
-                    stats.records_migrated,
+
+                checks: dict[str, dict[str, Any]] = {}
+
+                # ----------------------------------------------------------
+                # Phase 4: build HealthFeedState for each data feed.
+                # Live producer state lives on the lifespan-owned singletons
+                # (the code-graph ingester and the OTel trace ingester) and
+                # the module-level kg_refresh counters.
+                # ----------------------------------------------------------
+                code_graphs_state, code_graphs_running = await _code_graphs_feed_state(hot_store)
+                knowledge_graph_state, kg_edges_count, kg_running = _knowledge_graph_feed_state(
+                    kg_builder
                 )
-            except Exception as exc:
-                _aging_errors += 1
-                logger.warning("aging pre-warm failed (%s)", exc)
+                receiver_feed = _otel_receiver_feed()
+                local_traces_state, local_traces_count = await _local_traces_feed_state(
+                    hot_store, kg_running, receiver_feed
+                )
 
-        # ------------------------------------------------------------------
-        # Cold tier (F5): the warm->cold export cron.
-        # The cold tier is Parquet batches in object storage. Until this
-        # loop existed, ``ColdStore.export_batch`` -- the only producer of
-        # a cold object -- had no production caller, so the tier was
-        # reachable but not writable.
-        #
-        # The exporter reads the SAME warm store the aging service writes
-        # into: a second ``duckdb.connect()`` on the same file from the
-        # same process would fail on the file lock.
-        #
-        # It runs only when BOTH tiers exist. Lite mode has no cold store;
-        # ``AKOSHA_SKIP_AGING=1`` leaves no warm store. Either way the
-        # tier chain stops where the operator asked it to.
-        # ------------------------------------------------------------------
-        cold_exporter = await _lifespan_init_cold_exporter(cold_storage, aging_warm_store)
+                mcp_tool_call_state, mcp_tool_call_entities_count = await _mcp_tool_call_feed_state(
+                    hot_store, receiver_feed
+                )
+                skills_signer_state = _skills_signer_feed_state(signer_feed_state)
 
-        await _lifespan_start_cold_export_task(cold_exporter)
+                # The METRIC path's own feed. See ``_metrics_feed_state`` for
+                # why it exists and what each of its fields means.
+                metrics_receiver = get_shared_otel_receiver()
+                metrics_state = await _metrics_feed_state(metrics_receiver, hot_store)
 
-        # ------------------------------------------------------------------
-        # Phase 1.5 + Phase 1: load (or generate + persist) the signing
-        # keypair and build the lifespan-owned SignerFeedState (which
-        # now bundles the SkillsSigner for Phase 1 akosha_get_skill responses).
-        # This MUST happen BEFORE the health probe is defined — the probe
-        # closes over ``signer_feed_state`` as its single source of truth
-        # (no module globals; see the module-level comment above).
-        # Without persistence, every restart produces a fresh
-        # ``key_id`` and breaks all previously installed Skills (review
-        # R2-H1). The parameterless init_signer_feed_state() helper
-        # matches the other Bodai servers so Phase 2's installer and any
-        # future Phase 3+ caller can use one helper API across the
-        # ecosystem.
-        # ------------------------------------------------------------------
-        signer_feed_state = _lifespan_init_signer_feed_state()
+                aging_state, aging_running = _aging_feed_state(mcp_tool_call_entities_count)
 
-        # Register a default health probe that surfaces the state of every
-        # in-process data feed. Phase 4: body delegates per-feed evaluation
-        # to ``mcp_common.health.aggregator.aggregate_feed_states`` (plan §5).
-        # The aggregator rolls the four data feeds up into a worst-case
-        # ``status`` + per-feed verdicts (healthy/warming_up/degraded/failed);
-        # the route handler uses that top-level status to decide 200 vs 503.
-        # Infrastructure checks (hot_store, embeddings, cold_storage) sit
-        # alongside as before — they're not "data feeds" in the aggregator
-        # sense and don't fit the HealthFeedState shape.
-        async def _default_health_probe() -> dict[str, dict[str, Any]]:
-            """Probe every data feed the MCP server depends on.
-
-            Phase 4: per-feed evaluation lives in
-            :func:`mcp_common.health.aggregator.aggregate_feed_states`.
-            Each data feed (code_graphs, knowledge_graph, local_traces,
-            skills_signer) is reduced to a :class:`HealthFeedState`
-            snapshot from live producer state; the aggregator rolls them
-            up into a worst-case ``status`` + per-feed verdicts.
-            Infrastructure checks (hot_store, embeddings, cold_storage)
-            sit alongside as before — they don't fit the HealthFeedState
-            shape so they stay inline.
-            """
-            from mcp_common.health.aggregator import aggregate_feed_states
-
-            checks: dict[str, dict[str, Any]] = {}
-
-            # ----------------------------------------------------------
-            # Phase 4: build HealthFeedState for each data feed.
-            # Live producer state lives on the lifespan-owned singletons
-            # (the code-graph ingester and the OTel trace ingester) and
-            # the module-level kg_refresh counters.
-            # ----------------------------------------------------------
-            code_graphs_state, code_graphs_running = await _code_graphs_feed_state(hot_store)
-            knowledge_graph_state, kg_edges_count, kg_running = _knowledge_graph_feed_state(
-                kg_builder
-            )
-            receiver_feed = _otel_receiver_feed()
-            local_traces_state, local_traces_count = await _local_traces_feed_state(
-                hot_store, kg_running, receiver_feed
-            )
-
-            mcp_tool_call_state, mcp_tool_call_entities_count = await _mcp_tool_call_feed_state(
-                hot_store, receiver_feed
-            )
-            skills_signer_state = _skills_signer_feed_state(signer_feed_state)
-
-            # The METRIC path's own feed. See ``_metrics_feed_state`` for
-            # why it exists and what each of its fields means.
-            metrics_receiver = get_shared_otel_receiver()
-            metrics_state = await _metrics_feed_state(metrics_receiver, hot_store)
-
-            aging_state, aging_running = _aging_feed_state(mcp_tool_call_entities_count)
-
-            # Aggregate via mcp-common's canonical aggregator. The
-            # halflife is operator-tunable via HEALTH_FEED_HALFLIFE_SECONDS;
-            # the Phase 4 spec default is 300s.
-            halflife_seconds = int(os.getenv("HEALTH_FEED_HALFLIFE_SECONDS", "300"))
-            # Phase 4 observability: time the aggregator call so the
-            # ``mcp_common_health_aggregate_duration_ms`` histogram
-            # surfaces per-/health p50/p95/p99 latency to operators.
-            aggregator_start = time.perf_counter()
-            snap = aggregate_feed_states(
-                {
-                    "code_graphs_feed": code_graphs_state,
-                    "knowledge_graph_feed": knowledge_graph_state,
-                    "local_traces_feed": local_traces_state,
-                    "mcp_tool_call_feed": mcp_tool_call_state,
-                    "aging_feed": aging_state,
-                    "skills_signer": skills_signer_state,
-                    "metrics_feed": metrics_state,
-                },
-                halflife_seconds=halflife_seconds,
-            )
-            aggregator_duration_ms = (time.perf_counter() - aggregator_start) * 1000.0
-            # Phase 4 observability: emit the canonical health metrics
-            # (plan §4 Observability + §11.4 PromQL alerts) into the
-            # shared CollectorRegistry that the existing ``/metrics``
-            # endpoint already exposes. The four metrics:
-            # ``health_feed_status``, ``health_feed_errors_within_window``,
-            # ``mcp_common_health_halflife_seconds``,
-            # ``mcp_common_health_aggregate_duration_ms`` — are exactly
-            # the names referenced by the PromQL alert rules.
-            # Older mcp-common without the metrics module is a
-            # forward-compat miss; the body still works without
-            # emitting metrics. Operators see the alert rules
-            # silently produce no data — the runbook's
-            # forward-compat section documents this.
-            with suppress(ImportError):
-                from mcp_common.health.metrics import update_health_metrics
-
-                from akosha.observability.prometheus_metrics import get_metrics_registry
-
-                update_health_metrics(
-                    registry=get_metrics_registry(),
-                    snap=snap,
-                    repo="akosha",
+                # Aggregate via mcp-common's canonical aggregator. The
+                # halflife is operator-tunable via HEALTH_FEED_HALFLIFE_SECONDS;
+                # the Phase 4 spec default is 300s.
+                halflife_seconds = int(os.getenv("HEALTH_FEED_HALFLIFE_SECONDS", "300"))
+                # Phase 4 observability: time the aggregator call so the
+                # ``mcp_common_health_aggregate_duration_ms`` histogram
+                # surfaces per-/health p50/p95/p99 latency to operators.
+                aggregator_start = time.perf_counter()
+                snap = aggregate_feed_states(
+                    {
+                        "code_graphs_feed": code_graphs_state,
+                        "knowledge_graph_feed": knowledge_graph_state,
+                        "local_traces_feed": local_traces_state,
+                        "mcp_tool_call_feed": mcp_tool_call_state,
+                        "aging_feed": aging_state,
+                        "skills_signer": skills_signer_state,
+                        "metrics_feed": metrics_state,
+                    },
                     halflife_seconds=halflife_seconds,
-                    duration_ms=aggregator_duration_ms,
+                )
+                aggregator_duration_ms = (time.perf_counter() - aggregator_start) * 1000.0
+                # Phase 4 observability: emit the canonical health metrics
+                # (plan §4 Observability + §11.4 PromQL alerts) into the
+                # shared CollectorRegistry that the existing ``/metrics``
+                # endpoint already exposes. The four metrics:
+                # ``health_feed_status``, ``health_feed_errors_within_window``,
+                # ``mcp_common_health_halflife_seconds``,
+                # ``mcp_common_health_aggregate_duration_ms`` — are exactly
+                # the names referenced by the PromQL alert rules.
+                # Older mcp-common without the metrics module is a
+                # forward-compat miss; the body still works without
+                # emitting metrics. Operators see the alert rules
+                # silently produce no data — the runbook's
+                # forward-compat section documents this.
+                with suppress(ImportError):
+                    from mcp_common.health.metrics import update_health_metrics
+
+                    from akosha.observability.prometheus_metrics import get_metrics_registry
+
+                    update_health_metrics(
+                        registry=get_metrics_registry(),
+                        snap=snap,
+                        repo="akosha",
+                        halflife_seconds=halflife_seconds,
+                        duration_ms=aggregator_duration_ms,
+                    )
+
+                # Translate the aggregator's per-feed verdict into the legacy
+                # per-feed dict shape. Each entry carries ``ok`` (legacy
+                # boolean — True iff status == healthy), ``status`` (the new
+                # enum string), ``reason_codes`` (the operator-facing signal),
+                # and the four mandatory wire fields. Domain-specific extras
+                # are added below per feed.
+
+                def _feed_dict(name: str, state: HealthFeedState) -> dict[str, Any]:
+                    verdict = snap["checks"][name]
+                    return {
+                        "ok": verdict["healthy"],
+                        "healthy": verdict["healthy"],
+                        "status": verdict["status"].value,
+                        "reason_codes": [c.value for c in verdict["reason_codes"]],
+                        # Plan 2 Phase E2 §6.5 — 4 canonical fields per feed
+                        # on the wire (mcp-backend-wiring-discipline.md §3).
+                        # Renamed from the legacy ``feed_*`` prefix to match
+                        # the canonical contract; pre-1.0 replace, not extend.
+                        "entities_count": verdict["entities_count"],
+                        "last_updated_timestamp": verdict["last_updated_timestamp"],
+                        "cycles_total": verdict["cycles_total"],
+                        "errors_total": verdict["errors_total"],
+                        # The contract key the aggregator reads to separate a
+                        # dead producer (FAILED) from a genuinely warming feed.
+                        "ingester_running": state.ingester_running,
+                    }
+
+                checks["code_graphs_feed"] = _feed_dict("code_graphs_feed", code_graphs_state)
+                # Preserve the domain-specific ingester_running boolean on
+                # the wire (Phase 5/6 installer surfaces this in tooling).
+                checks["code_graphs_feed"]["ingester_running"] = code_graphs_running
+
+                kg_dict = _feed_dict("knowledge_graph_feed", knowledge_graph_state)
+                kg_dict["edges_count"] = kg_edges_count
+                kg_dict["refresh_task_running"] = kg_running
+                # The graph has exactly one producer (kg_refresh) and exactly
+                # one SOURCE of rows (the event subscriber writing the
+                # ``conversations`` table). Surfacing the source producer's
+                # state here is what stops an empty graph from reading as
+                # "nothing to see" when the truth is "nothing is producing".
+                kg_dict["source_producer_running"] = _event_subscriber_running
+                kg_dict["source_producer"] = (
+                    "event_subscriber (Redis bodai:events -> conversations)"
+                )
+                # The producer's WORK, in three numbers.
+                #
+                # ``entries_total`` is every entry read. ``entries_candidate``
+                # is the subset that SHOULD have produced a row: the indexed
+                # channels, plus the entries whose channel could not be read.
+                # ``entries_indexed`` is the rows that actually landed.
+                #
+                # The stall signal gates on the CANDIDATE count, not on the
+                # total: the hook bridge publishes six channels and only one
+                # of them is indexed, so gating on "entries read" reports a
+                # healthy pipeline that is correctly dropping traffic as
+                # stalled. Gating on the candidate count keeps the two apart
+                # -- "the producer received input that should have landed
+                # and nothing landed" is a stall; "the producer received
+                # nothing indexable" is an empty feed.
+                kg_dict["source_producer_entries_total"] = int(
+                    getattr(_event_subscriber, "entries_consumed", 0) or 0
+                )
+                kg_dict["source_producer_entries_candidate"] = int(
+                    getattr(_event_subscriber, "entries_candidate", 0) or 0
+                )
+                kg_dict["source_producer_entries_indexed"] = int(
+                    getattr(_event_subscriber, "entries_indexed", 0) or 0
+                )
+                # Transport failures, counted. The rollback signal used to
+                # grep "xreadgroup error" out of another component's log
+                # file, which reads zero forever once that file rotates or
+                # that component is fixed -- a green check that means
+                # nothing. A counter in the payload cannot rot.
+                kg_dict["source_producer_read_errors_total"] = int(
+                    getattr(_event_subscriber, "read_errors", 0) or 0
+                )
+                # A feed that has cycled for weeks without a single row is
+                # stalled, not warming up. Move the status, so the difference
+                # between "not started yet" and "never producing" is visible
+                # in the field an operator and an aggregator actually read.
+                apply_stall_status(
+                    kg_dict,
+                    producer_active=int(kg_dict.get("source_producer_entries_candidate") or 0) > 0,
+                )
+                checks["knowledge_graph_feed"] = kg_dict
+
+                lt_dict = _feed_dict("local_traces_feed", local_traces_state)
+                # Preserve domain-specific OTel visibility fields.
+                lt_dict["feed_populated"] = local_traces_count > 0
+                # PR-A8: these fields describe the OTLP RECEIVER now. The old
+                # ``otel_ingester_*`` names described the legacy poller, which is
+                # retired; keeping the names would make a permanently-dead
+                # producer look like the live one in the health payload.
+                lt_dict["otel_receiver_running"] = receiver_feed.running
+                lt_dict["otel_receiver_http_port"] = receiver_feed.http_port
+                lt_dict["otel_receiver_batches_total"] = receiver_feed.batches_total
+                lt_dict["otel_receiver_errors_total"] = receiver_feed.errors_total
+                # The ``conversations`` table is written ONLY by the event
+                # subscriber. When it is not running, the table is empty and
+                # ``feed_populated`` is False — an empty feed, not a healthy
+                # one. Report the producer so the difference is visible.
+                lt_dict["event_subscriber_running"] = _event_subscriber_running
+                lt_dict["event_subscriber_enabled"] = _event_subscriber_enabled
+                lt_dict["operational_mode"] = "lite" if is_lite_mode else "standard"
+                lt_dict["source"] = (
+                    "conversations (count_conversations, bounded lower bound at 1000; "
+                    "populated by the event subscriber) + spans_substrate "
+                    "(populated by the OTLP receiver; bounded lower bound at 1000)"
+                )
+                # The same starvation signature as the knowledge graph: the
+                # feed has cycled tens of thousands of times with zero rows
+                # while its producer (the OTLP receiver) is ingesting
+                # batches. "warming_up" after 46,571 cycles is not a warm-up.
+                #
+                # Gated on the receiver's WORK: a box where nobody sends
+                # spans has an empty feed because there was nothing to
+                # ingest, and that is not a stall.
+                apply_stall_status(
+                    lt_dict,
+                    producer_active=int(lt_dict.get("otel_receiver_batches_total") or 0) > 0,
+                )
+                checks["local_traces_feed"] = lt_dict
+
+                # REQ-TSQ-008 (docs/plans/2026-09-26-tool-surface-quality.md):
+                # expose the mcp_tool_call sub-feed as its own per-feed dict so
+                # operators can distinguish a degraded tool-call trace feed from
+                # a healthy trace feed in general (the aggregator's worst-case
+                # 503 contract uses this; the per-feed dict carries the four
+                # mandatory signals: entities_count, last_updated_timestamp,
+                # cycles_total, errors_total). ``source`` documents the filter
+                # so operators can reproduce the count via mcp__akosha__query_local_traces.
+                mt_dict = _feed_dict("mcp_tool_call_feed", mcp_tool_call_state)
+                mt_dict["source"] = f"spans_substrate(task_class={TASK_CLASS_MCP_TOOL_CALL!r})"
+                mt_dict["otel_receiver_running"] = receiver_feed.running
+                checks["mcp_tool_call_feed"] = mt_dict
+
+                # Phase 2 (REQ-FEED-003): the aging cron runs over the shared
+                # span and memory task classes (it doesn't grow a new
+                # collection). The cycle counter and the aging_task boolean are
+                # the load-bearing signals — ``entities_count`` mirrors the
+                # mcp_tool_call count so operators don't see a confusing "aging
+                # processed 0 rows" while the upstream trace feed is healthy.
+                ag_dict = _feed_dict("aging_feed", aging_state)
+                ag_dict["source"] = (
+                    "AgingService.migrate_hot_to_warm(task_class in "
+                    f"({TASK_CLASS_MCP_TOOL_CALL!r}, {TASK_CLASS_SESSION_MEMORY!r})) "
+                    "interval=AKOSHA_AGING_INTERVAL_SECONDS "
+                    "cutoff=AKOSHA_AGING_CUTOFF_DAYS"
+                )
+                ag_dict["aging_task_running"] = aging_running
+                checks["aging_feed"] = ag_dict
+
+                # Phase 1.5: keep the legacy manifest fields on the wire so
+                # tooling that already parses key_count / pubkeys keeps working.
+                ss_dict = _feed_dict("skills_signer", skills_signer_state)
+                if signer_feed_state is not None:
+                    ss_dict["feed"] = "skills_signer"
+                    ss_dict["generation"] = signer_feed_state.generation
+                    manifest_dict = signer_feed_state.manifest.as_dict()
+                    ss_dict["key_count"] = manifest_dict["key_count"]
+                    ss_dict["pubkeys"] = manifest_dict["pubkeys"]
+                else:
+                    ss_dict["error"] = "signer feed state not initialized; awaiting lifespan"
+                checks["skills_signer"] = ss_dict
+
+                # The metric path's per-feed dict. ``substrate_ready`` is the
+                # field an operator reads first: it says whether the durable
+                # write is happening, which is the question the exposed series
+                # cannot answer — a series on /metrics is visible whether or
+                # not anything backs it.
+                ms_dict = _feed_dict("metrics_feed", metrics_state)
+                ms_dict["source"] = (
+                    "metrics_substrate (written by the OTLP MetricsService receiver; "
+                    "entities_count is a bounded lower bound at 1000)"
+                )
+                ms_dict["otel_receiver_running"] = metrics_state.ingester_running
+                ms_dict["substrate_ready"] = bool(
+                    getattr(metrics_receiver, "metrics_substrate_ready", True)
+                )
+                ms_dict["batches_total"] = _count_or_zero(
+                    getattr(metrics_receiver, "metrics_batches_total", 0)
+                )
+                checks["metrics_feed"] = ms_dict
+
+                # ----------------------------------------------------------
+                # Infrastructure checks (not data feeds — kept inline).
+                # ----------------------------------------------------------
+
+                # Hot store: ping if available, otherwise just check it exists.
+                if hot_store is None:
+                    checks["hot_store"] = {"ok": False, "error": "not initialized"}
+                else:
+                    ping = getattr(hot_store, "ping", None)
+                    if callable(ping):
+                        try:
+                            await ping()
+                            checks["hot_store"] = {"ok": True}
+                        except Exception as exc:
+                            checks["hot_store"] = {"ok": False, "error": str(exc)}
+                    else:
+                        checks["hot_store"] = {"ok": True}
+
+                # Embedding service: report fallback-mode as a soft warning but
+                # still healthy (the server works without real embeddings).
+                if embedding_service is None:
+                    checks["embeddings"] = {"ok": False, "error": "not initialized"}
+                else:
+                    is_avail = embedding_service.is_available()
+                    checks["embeddings"] = {
+                        "ok": True,
+                        "mode": "real" if is_avail else "fallback",
+                    }
+
+                # Cold storage: optional; ``None`` means the mode disabled it.
+                checks["cold_storage"] = (
+                    {"ok": True}
+                    if cold_storage is not None
+                    else {"ok": True, "note": "disabled in current mode"}
                 )
 
-            # Translate the aggregator's per-feed verdict into the legacy
-            # per-feed dict shape. Each entry carries ``ok`` (legacy
-            # boolean — True iff status == healthy), ``status`` (the new
-            # enum string), ``reason_codes`` (the operator-facing signal),
-            # and the four mandatory wire fields. Domain-specific extras
-            # are added below per feed.
-
-            def _feed_dict(name: str, state: HealthFeedState) -> dict[str, Any]:
-                verdict = snap["checks"][name]
-                return {
-                    "ok": verdict["healthy"],
-                    "healthy": verdict["healthy"],
-                    "status": verdict["status"].value,
-                    "reason_codes": [c.value for c in verdict["reason_codes"]],
-                    # Plan 2 Phase E2 §6.5 — 4 canonical fields per feed
-                    # on the wire (mcp-backend-wiring-discipline.md §3).
-                    # Renamed from the legacy ``feed_*`` prefix to match
-                    # the canonical contract; pre-1.0 replace, not extend.
-                    "entities_count": verdict["entities_count"],
-                    "last_updated_timestamp": verdict["last_updated_timestamp"],
-                    "cycles_total": verdict["cycles_total"],
-                    "errors_total": verdict["errors_total"],
-                    # The contract key the aggregator reads to separate a
-                    # dead producer (FAILED) from a genuinely warming feed.
-                    "ingester_running": state.ingester_running,
+                # ----------------------------------------------------------
+                # Top-level aggregate verdict for the route handler.
+                # ``ok`` is True iff every per-feed verdict is healthy.
+                # ----------------------------------------------------------
+                all_data_feeds_ok = all(
+                    snap["checks"][name]["healthy"] for name in AGGREGATED_DATA_FEED_NAMES
+                )
+                checks["_aggregate"] = {
+                    "status": snap["status"].value,
+                    "reason_codes": [c.value for c in snap["reason_codes"]],
+                    "data_feeds_ok": all_data_feeds_ok,
+                    "halflife_seconds": halflife_seconds,
                 }
+                # A stalled feed must not be masked by the aggregate's
+                # ``warming_up`` verdict: the whole point of the signal is
+                # that "not started yet" and "never producing" look
+                # different to whoever reads this.
+                apply_stall_status_to_aggregate(checks)
 
-            checks["code_graphs_feed"] = _feed_dict("code_graphs_feed", code_graphs_state)
-            # Preserve the domain-specific ingester_running boolean on
-            # the wire (Phase 5/6 installer surfaces this in tooling).
-            checks["code_graphs_feed"]["ingester_running"] = code_graphs_running
+                return checks
 
-            kg_dict = _feed_dict("knowledge_graph_feed", knowledge_graph_state)
-            kg_dict["edges_count"] = kg_edges_count
-            kg_dict["refresh_task_running"] = kg_running
-            # The graph has exactly one producer (kg_refresh) and exactly
-            # one SOURCE of rows (the event subscriber writing the
-            # ``conversations`` table). Surfacing the source producer's
-            # state here is what stops an empty graph from reading as
-            # "nothing to see" when the truth is "nothing is producing".
-            kg_dict["source_producer_running"] = _event_subscriber_running
-            kg_dict["source_producer"] = "event_subscriber (Redis bodai:events -> conversations)"
-            # The producer's WORK, in three numbers.
+            # Phase 1.5 signer init was moved above the probe definition so the
+            # probe can close over ``signer_feed_state``. Nothing to do here.
+
+            set_health_probe(_default_health_probe)
+
+            # Phase 3 (REQ-RUNTIME-001 / Plan 1 Task 3.1): push the static
+            # agent catalog to Oneiric as a fire-and-forget background task,
+            # mirroring the registration pattern used by Session-Buddy. The coroutine
+            # is fail-soft by contract (see ``oneiric_runtime.py``) so a
+            # degraded Oneiric instance never blocks Akosha boot.
+            global _oneiric_push_task
+            _oneiric_push_task = asyncio.create_task(
+                report_runtime_to_oneiric(app), name="akosha.oneiric_push"
+            )
+
+            # v7 PR-A3: the receiver's two lifespan tasks. Both ship as stubs at
+            # PR-A3 (see OTLPReceiver.run_canary_emitter / run_retention_sweep)
+            # and run in parallel with the MCP server.
+            canary_task = asyncio.create_task(
+                receiver.run_canary_emitter(stop_event), name="receiver_canary"
+            )
+            retention_task = asyncio.create_task(
+                receiver.run_retention_sweep(stop_event), name="spans_retention_sweep"
+            )
+
+            # v7 PR-A5: the heartbeat watcher. It reads spans_substrate through
+            # SpanQuery -- the SAME store the receiver writes -- and reports MCP
+            # servers that have stopped emitting spans. The roster is injected
+            # rather than read from a module global so the watcher stays
+            # independently testable and free of import-order coupling.
             #
-            # ``entries_total`` is every entry read. ``entries_candidate``
-            # is the subset that SHOULD have produced a row: the indexed
-            # channels, plus the entries whose channel could not be read.
-            # ``entries_indexed`` is the rows that actually landed.
-            #
-            # The stall signal gates on the CANDIDATE count, not on the
-            # total: the hook bridge publishes six channels and only one
-            # of them is indexed, so gating on "entries read" reports a
-            # healthy pipeline that is correctly dropping traffic as
-            # stalled. Gating on the candidate count keeps the two apart
-            # -- "the producer received input that should have landed
-            # and nothing landed" is a stall; "the producer received
-            # nothing indexable" is an empty feed.
-            kg_dict["source_producer_entries_total"] = int(
-                getattr(_event_subscriber, "entries_consumed", 0) or 0
-            )
-            kg_dict["source_producer_entries_candidate"] = int(
-                getattr(_event_subscriber, "entries_candidate", 0) or 0
-            )
-            kg_dict["source_producer_entries_indexed"] = int(
-                getattr(_event_subscriber, "entries_indexed", 0) or 0
-            )
-            # Transport failures, counted. The rollback signal used to
-            # grep "xreadgroup error" out of another component's log
-            # file, which reads zero forever once that file rotates or
-            # that component is fixed -- a green check that means
-            # nothing. A counter in the payload cannot rot.
-            kg_dict["source_producer_read_errors_total"] = int(
-                getattr(_event_subscriber, "read_errors", 0) or 0
-            )
-            # A feed that has cycled for weeks without a single row is
-            # stalled, not warming up. Move the status, so the difference
-            # between "not started yet" and "never producing" is visible
-            # in the field an operator and an aggregator actually read.
-            apply_stall_status(
-                kg_dict,
-                producer_active=int(kg_dict.get("source_producer_entries_candidate") or 0) > 0,
-            )
-            checks["knowledge_graph_feed"] = kg_dict
+            # The roster comes from config. An EMPTY roster is a P0 in its own
+            # right: a watcher with nothing to watch is a misconfiguration, not
+            # an all-clear, and the watcher reports that rather than silently
+            # reporting healthy.
+            from akosha.config import get_config
+            from akosha.observability.heartbeat_watcher import HeartbeatWatcher
+            from akosha.storage.span_query import SpanQuery
 
-            lt_dict = _feed_dict("local_traces_feed", local_traces_state)
-            # Preserve domain-specific OTel visibility fields.
-            lt_dict["feed_populated"] = local_traces_count > 0
-            # PR-A8: these fields describe the OTLP RECEIVER now. The old
-            # ``otel_ingester_*`` names described the legacy poller, which is
-            # retired; keeping the names would make a permanently-dead
-            # producer look like the live one in the health payload.
-            lt_dict["otel_receiver_running"] = receiver_feed.running
-            lt_dict["otel_receiver_http_port"] = receiver_feed.http_port
-            lt_dict["otel_receiver_batches_total"] = receiver_feed.batches_total
-            lt_dict["otel_receiver_errors_total"] = receiver_feed.errors_total
-            # The ``conversations`` table is written ONLY by the event
-            # subscriber. When it is not running, the table is empty and
-            # ``feed_populated`` is False — an empty feed, not a healthy
-            # one. Report the producer so the difference is visible.
-            lt_dict["event_subscriber_running"] = _event_subscriber_running
-            lt_dict["event_subscriber_enabled"] = _event_subscriber_enabled
-            lt_dict["operational_mode"] = "lite" if is_lite_mode else "standard"
-            lt_dict["source"] = (
-                "conversations (count_conversations; hot_store.query_traces, "
-                "populated via kg_refresh) + spans_substrate (populated by the "
-                "OTLP receiver)"
+            heartbeat_watcher = HeartbeatWatcher(
+                SpanQuery(hot_store),
+                known_mcp_servers=get_config().otel.receiver.known_mcp_servers,
             )
-            # The same starvation signature as the knowledge graph: the
-            # feed has cycled tens of thousands of times with zero rows
-            # while its producer (the OTLP receiver) is ingesting
-            # batches. "warming_up" after 46,571 cycles is not a warm-up.
-            #
-            # Gated on the receiver's WORK: a box where nobody sends
-            # spans has an empty feed because there was nothing to
-            # ingest, and that is not a stall.
-            apply_stall_status(
-                lt_dict,
-                producer_active=int(lt_dict.get("otel_receiver_batches_total") or 0) > 0,
-            )
-            checks["local_traces_feed"] = lt_dict
-
-            # REQ-TSQ-008 (docs/plans/2026-09-26-tool-surface-quality.md):
-            # expose the mcp_tool_call sub-feed as its own per-feed dict so
-            # operators can distinguish a degraded tool-call trace feed from
-            # a healthy trace feed in general (the aggregator's worst-case
-            # 503 contract uses this; the per-feed dict carries the four
-            # mandatory signals: entities_count, last_updated_timestamp,
-            # cycles_total, errors_total). ``source`` documents the filter
-            # so operators can reproduce the count via mcp__akosha__query_local_traces.
-            mt_dict = _feed_dict("mcp_tool_call_feed", mcp_tool_call_state)
-            mt_dict["source"] = "spans_substrate(task_class='mcp_tool_call')"
-            mt_dict["otel_receiver_running"] = receiver_feed.running
-            checks["mcp_tool_call_feed"] = mt_dict
-
-            # Phase 2 (REQ-FEED-003): the aging cron runs over the same
-            # mcp_tool_call rows (it doesn't grow a new collection). The
-            # cycle counter and the aging_task boolean are the load-bearing
-            # signals — ``entities_count`` mirrors the mcp_tool_call count
-            # so operators don't see a confusing "aging processed 0 rows"
-            # while the upstream trace feed is healthy.
-            ag_dict = _feed_dict("aging_feed", aging_state)
-            ag_dict["source"] = (
-                "AgingService.migrate_hot_to_warm(task_class='mcp_tool_call') "
-                "interval=AKOSHA_AGING_INTERVAL_SECONDS "
-                "cutoff=AKOSHA_AGING_CUTOFF_DAYS"
-            )
-            ag_dict["aging_task_running"] = aging_running
-            checks["aging_feed"] = ag_dict
-
-            # Phase 1.5: keep the legacy manifest fields on the wire so
-            # tooling that already parses key_count / pubkeys keeps working.
-            ss_dict = _feed_dict("skills_signer", skills_signer_state)
-            if signer_feed_state is not None:
-                ss_dict["feed"] = "skills_signer"
-                ss_dict["generation"] = signer_feed_state.generation
-                manifest_dict = signer_feed_state.manifest.as_dict()
-                ss_dict["key_count"] = manifest_dict["key_count"]
-                ss_dict["pubkeys"] = manifest_dict["pubkeys"]
-            else:
-                ss_dict["error"] = "signer feed state not initialized; awaiting lifespan"
-            checks["skills_signer"] = ss_dict
-
-            # The metric path's per-feed dict. ``substrate_ready`` is the
-            # field an operator reads first: it says whether the durable
-            # write is happening, which is the question the exposed series
-            # cannot answer — a series on /metrics is visible whether or
-            # not anything backs it.
-            ms_dict = _feed_dict("metrics_feed", metrics_state)
-            ms_dict["source"] = (
-                "metrics_substrate (written by the OTLP MetricsService receiver; "
-                "entities_count is a bounded lower bound at 1000)"
-            )
-            ms_dict["otel_receiver_running"] = metrics_state.ingester_running
-            ms_dict["substrate_ready"] = bool(
-                getattr(metrics_receiver, "metrics_substrate_ready", True)
-            )
-            ms_dict["batches_total"] = _count_or_zero(
-                getattr(metrics_receiver, "metrics_batches_total", 0)
-            )
-            checks["metrics_feed"] = ms_dict
-
-            # ----------------------------------------------------------
-            # Infrastructure checks (not data feeds — kept inline).
-            # ----------------------------------------------------------
-
-            # Hot store: ping if available, otherwise just check it exists.
-            if hot_store is None:
-                checks["hot_store"] = {"ok": False, "error": "not initialized"}
-            else:
-                ping = getattr(hot_store, "ping", None)
-                if callable(ping):
-                    try:
-                        await ping()
-                        checks["hot_store"] = {"ok": True}
-                    except Exception as exc:
-                        checks["hot_store"] = {"ok": False, "error": str(exc)}
-                else:
-                    checks["hot_store"] = {"ok": True}
-
-            # Embedding service: report fallback-mode as a soft warning but
-            # still healthy (the server works without real embeddings).
-            if embedding_service is None:
-                checks["embeddings"] = {"ok": False, "error": "not initialized"}
-            else:
-                is_avail = embedding_service.is_available()
-                checks["embeddings"] = {
-                    "ok": True,
-                    "mode": "real" if is_avail else "fallback",
-                }
-
-            # Cold storage: optional; ``None`` means the mode disabled it.
-            checks["cold_storage"] = (
-                {"ok": True}
-                if cold_storage is not None
-                else {"ok": True, "note": "disabled in current mode"}
+            heartbeat_task = asyncio.create_task(
+                heartbeat_watcher.run(stop_event), name="heartbeat_watcher"
             )
 
-            # ----------------------------------------------------------
-            # Top-level aggregate verdict for the route handler.
-            # ``ok`` is True iff every per-feed verdict is healthy.
-            # ----------------------------------------------------------
-            all_data_feeds_ok = all(
-                snap["checks"][name]["healthy"] for name in AGGREGATED_DATA_FEED_NAMES
-            )
-            checks["_aggregate"] = {
-                "status": snap["status"].value,
-                "reason_codes": [c.value for c in snap["reason_codes"]],
-                "data_feeds_ok": all_data_feeds_ok,
-                "halflife_seconds": halflife_seconds,
+            yield {
+                "akosha_ready": True,
+                "embedding_service": embedding_service,
+                "analytics_service": analytics_service,
+                "tracer": tracer,
+                "meter": meter,
+                "mode": "lite" if is_lite_mode else "standard",
+                "cache_client": cache_client,
+                "cold_storage": cold_storage,
+                "otel_receiver": receiver,
             }
-            # A stalled feed must not be masked by the aggregate's
-            # ``warming_up`` verdict: the whole point of the signal is
-            # that "not started yet" and "never producing" look
-            # different to whoever reads this.
-            apply_stall_status_to_aggregate(checks)
-
-            return checks
-
-        # Phase 1.5 signer init was moved above the probe definition so the
-        # probe can close over ``signer_feed_state``. Nothing to do here.
-
-        set_health_probe(_default_health_probe)
-
-        # Phase 3 (REQ-RUNTIME-001 / Plan 1 Task 3.1): push the static
-        # agent catalog to Oneiric as a fire-and-forget background task,
-        # mirroring the registration pattern used by Session-Buddy. The coroutine
-        # is fail-soft by contract (see ``oneiric_runtime.py``) so a
-        # degraded Oneiric instance never blocks Akosha boot.
-        global _oneiric_push_task
-        _oneiric_push_task = asyncio.create_task(
-            report_runtime_to_oneiric(app), name="akosha.oneiric_push"
-        )
-
-        # v7 PR-A3: the receiver's two lifespan tasks. Both ship as stubs at
-        # PR-A3 (see OTLPReceiver.run_canary_emitter / run_retention_sweep)
-        # and run in parallel with the MCP server.
-        canary_task = asyncio.create_task(
-            receiver.run_canary_emitter(stop_event), name="receiver_canary"
-        )
-        retention_task = asyncio.create_task(
-            receiver.run_retention_sweep(stop_event), name="spans_retention_sweep"
-        )
-
-        # v7 PR-A5: the heartbeat watcher. It reads spans_substrate through
-        # SpanQuery -- the SAME store the receiver writes -- and reports MCP
-        # servers that have stopped emitting spans. The roster is injected
-        # rather than read from a module global so the watcher stays
-        # independently testable and free of import-order coupling.
-        #
-        # The roster comes from config. An EMPTY roster is a P0 in its own
-        # right: a watcher with nothing to watch is a misconfiguration, not
-        # an all-clear, and the watcher reports that rather than silently
-        # reporting healthy.
-        from akosha.config import get_config
-        from akosha.observability.heartbeat_watcher import HeartbeatWatcher
-        from akosha.storage.span_query import SpanQuery
-
-        heartbeat_watcher = HeartbeatWatcher(
-            SpanQuery(hot_store),
-            known_mcp_servers=get_config().otel.receiver.known_mcp_servers,
-        )
-        heartbeat_task = asyncio.create_task(
-            heartbeat_watcher.run(stop_event), name="heartbeat_watcher"
-        )
-
-        yield {
-            "akosha_ready": True,
-            "embedding_service": embedding_service,
-            "analytics_service": analytics_service,
-            "tracer": tracer,
-            "meter": meter,
-            "mode": "lite" if is_lite_mode else "standard",
-            "cache_client": cache_client,
-            "cold_storage": cold_storage,
-            "otel_receiver": receiver,
-        }
+        finally:
+            # A startup failure before the yield skips the normal
+            # shutdown path below; clear the published analytics singleton
+            # so a failed lifespan cannot leak this instance (and its
+            # SQLite handle) to the next create_app() call.
+            set_shared_analytics_service(None)
 
         # v7 PR-A3: reverse-order shutdown for the receiver.
         #

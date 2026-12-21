@@ -21,6 +21,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Prefix of the actionable ``RuntimeError`` raised by ``WarmStore.initialize()``
+#: when an existing non-empty warm database has an embedding-width mismatch.
+_WARM_SCHEMA_MISMATCH_PREFIX = "WarmStore: schema mismatch at"
+
+
+def _is_warm_schema_mismatch(exc: BaseException) -> bool:
+    """Return True when ``exc`` is WarmStore's non-empty schema-width mismatch.
+
+    ``WarmStore.initialize()`` raises this RuntimeError when the on-disk
+    ``conversations`` table has rows at a different embedding width than the
+    configured schema. That is a configuration/rollback signal, not an
+    optional warm-tier outage: callers must not downgrade it to a warning.
+    """
+    return isinstance(exc, RuntimeError) and _WARM_SCHEMA_MISMATCH_PREFIX in str(exc)
+
 
 def _safe_exc_message(exc: BaseException, *dsns: str | None) -> str:
     """Render an exception for logging with any DSNs redacted.
@@ -205,6 +220,14 @@ class AkoshaApplication:
 
         try:
             resolved_dim = resolve_embedding_dim(get_embedding_service())
+        except Exception as exc:
+            logger.warning(
+                "Embedding dimension resolution failed (%s); falling back to the fleet contract",
+                exc,
+            )
+            resolved_dim = resolve_embedding_dim()
+
+        try:
             hot_cfg = self._read_hot_store_config()
             hot_store: HotStore | None = create_hot_store(
                 backend=hot_cfg["backend"],
@@ -242,6 +265,7 @@ class AkoshaApplication:
                 backend=warm_cfg["backend"],
                 pg_url=warm_cfg["pg_url"],
                 database_path=warm_cfg["db_path"],
+                embedding_dimension=resolved_dim,
             )
             if warm_store is not None:
                 await warm_store.initialize()
@@ -254,20 +278,25 @@ class AkoshaApplication:
             # named ``backend`` that holds a class name cannot be
             # grepped against the configured selector.
             logger.info(
-                "WarmStore initialized (backend=%s, backend_class=%s, requested=%s)",
+                "WarmStore initialized (backend=%s, backend_class=%s, requested=%s, dim=%d)",
                 effective_warm_backend(warm_store),
                 type(warm_store).__name__ if warm_store else "disabled",
                 warm_cfg["backend"],
+                resolved_dim,
             )
         except Exception as exc:
             # NOTE (2026-09-27 security review): asyncpg / PgvectorAdapter
             # exceptions may embed the connection DSN in str(exc) —
             # redact before logging.
-            logger.warning(
-                "WarmStore init failed (%s)",
-                _safe_exc_message(exc, warm_cfg.get("pg_url")),
-            )
+            message = _safe_exc_message(exc, warm_cfg.get("pg_url"))
             self.warm_store = None
+            if _is_warm_schema_mismatch(exc):
+                # A non-empty warm schema at the wrong width is a rollback
+                # signal, not an optional-tier outage: surface it loudly so
+                # startup fails rather than silently disabling warm aging.
+                logger.error("WarmStore schema mismatch: %s", message)
+                raise
+            logger.warning("WarmStore init failed (%s)", message)
 
         # WebSocket invocations subscriber (BodaiToolInvocationSubscriber ->
         # HotStore via Redis Streams push).
