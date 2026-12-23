@@ -710,6 +710,7 @@ def register_analytics_tools(
             >>> result["anomalies"][0]["z_score"]
             4.2
         """
+        # Implements: REQ-MCPTD-006
         # Validate input
         params = validate_request(
             DetectAnomaliesRequest,
@@ -1121,6 +1122,7 @@ def register_graph_tools(
             >>> result["hops"]
             1
         """
+        # Implements: REQ-MCPTD-006
         # Validate input
         params = validate_request(
             FindPathRequest,
