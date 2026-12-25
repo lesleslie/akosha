@@ -1,48 +1,32 @@
 """ed25519 signing infrastructure for Bodai skill/agent distribution.
 
-Part of Phase 1.5 of `docs/plans/2026-09-09-bodai-skill-agent-distribution.md`.
-This package implements the cryptographic layer that gates Phase 2/6
-installer primitives (without signing, the installer is a generic
-RCE primitive — see plan §11 B-1).
+Thin re-export of :mod:`mcp_common.skills_signer`. The canonical
+implementation lives in ``mcp-common``; this package keeps the
+``akosha.skills_signer`` import path working for akosha's callers and
+tests.
 
-Public surface:
+Public surface (re-exported from mcp_common):
 
 - :func:`generate_keypair` — produce a fresh ed25519 keypair with a
   deterministic 16-char hex ``key_id``.
 - :func:`load_or_create_keypair` — load a persisted keypair from PEM,
-  or generate + persist a fresh one. Use this at lifespan startup so
-  every server restart preserves the same ``key_id``; without
-  persistence, every restart breaks all previously installed Skills.
+  or generate + persist a fresh one.
 - :class:`Keypair` — the private + public key halves plus ``key_id``.
 - :class:`SkillsSigner` — wraps a private key, exposes
   :meth:`SkillsSigner.sign` and :meth:`SkillsSigner.pubkey_manifest`.
 - :class:`PubkeyManifest` / :class:`PubkeyManifestEntry` — the set of
   trusted public keys for a server.
-- :func:`build_pubkey_manifest` / :func:`merge_manifests` —
-  constructors for :class:`PubkeyManifest`. ``build_pubkey_manifest``
-  accepts one keypair or a list (rotation); ``merge_manifests``
-  combines existing manifests.
+- :func:`build_pubkey_manifest` / :func:`merge_manifests` — manifest
+  constructors.
 - :func:`manifest_from_dict` / :func:`manifest_entry_from_dict` —
   deserialize a manifest from a ``/health`` JSON payload.
 - :func:`verify_signature` — pure-function verification against a
-  pubkey manifest entry. Used by Phase 2/6 installers before any write
-  to ``~/.claude/skills/`` or ``~/.claude/agents/``.
-- :func:`canonicalize_payload` — deterministic JSON encoding (sorted
-  keys, no whitespace, UTF-8). All signatures are over canonicalized
-  bytes.
-- :func:`canonical_payload_for_signing` — strips post-signing
-  annotation fields (``signature``, ``server_pubkey_id``) before
-  canonicalization. Use this for SkillMetadata / AgentMetadata that
-  carries its own signature fields.
+  pubkey manifest entry.
+- :func:`canonicalize_payload` / :func:`canonical_payload_for_signing` —
+  deterministic JSON encoding used for signing.
 - Exception hierarchy: :class:`SkillsSignerError`,
   :class:`UnknownKeyIdError`, :class:`MalformedManifestError`,
   :class:`InvalidManifestAlgorithmError`.
-
-Canonicalization is intentionally simple (sorted keys, no whitespace)
-rather than RFC 8785 JCS — every server and client uses the same
-``json.dumps(obj, sort_keys=True, separators=(",", ":"))`` call, so
-byte-equality is trivial to verify. The wire format is the
-canonicalized UTF-8 JSON; signatures are over those bytes.
 """
 
 from __future__ import annotations

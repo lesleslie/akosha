@@ -54,7 +54,9 @@ dependencies = [
     # provider BEFORE the server is built, so akosha inherits one it does
     # not own — the ownership distinction is what keeps a component from
     # closing an exporter that belongs to someone else.
-    "mcp-common>=0.36.0",
+    # 0.38.0 ships `mcp_common.skills_signer`, which akosha re-exports
+    # from `akosha.skills_signer` (REQ-HOSTINT-003).
+    "mcp-common>=0.38.0",
 ]
 
 [project.scripts]
