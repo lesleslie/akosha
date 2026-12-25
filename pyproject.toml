@@ -56,7 +56,9 @@ dependencies = [
     # closing an exporter that belongs to someone else.
     # 0.38.0 ships `mcp_common.skills_signer`, which akosha re-exports
     # from `akosha.skills_signer` (REQ-HOSTINT-003).
-    "mcp-common>=0.38.0",
+    # 0.39.0 ships `mcp_common.instruction_drift`, consumed by
+    # `scripts/audit_instruction_drift.py`.
+    "mcp-common>=0.39.0",
 ]
 
 [project.scripts]

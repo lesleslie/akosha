@@ -2,7 +2,7 @@
 
 These tests pin three classes of facts that have drifted in past releases:
 
-1. The total number of MCP tools exposed by the server (matches README/CLAUDE.md claims).
+1. The total number of MCP tools exposed by the server (matches README/AGENTS.md claims).
 2. Documented environment variables are actually read by the package code.
 3. The HTTP ``User-Agent`` string interpolates from ``__version__`` rather than
    hardcoding a version literal.
@@ -15,12 +15,10 @@ this file.
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 
 import pytest
-
 
 # ---------------------------------------------------------------------------
 # Tool count guard
@@ -34,7 +32,7 @@ EXPECTED_MIN_TOOLS = 20
 
 @pytest.mark.asyncio
 async def test_mcp_tool_count_matches_documented() -> None:
-    """Pin the canonical MCP tool count so README/CLAUDE.md claims stay in sync.
+    """Pin the canonical MCP tool count so README/AGENTS.md claims stay in sync.
 
     The Akosha MCP server exposes tools via the W0 ``_apply_tool_profile``
     dispatch. The full profile adds:
@@ -52,7 +50,7 @@ async def test_mcp_tool_count_matches_documented() -> None:
     total = sum(len(tools) for tools in REGISTRATION_TOOLS.values())
     assert total >= EXPECTED_MIN_TOOLS, (
         f"Expected >= {EXPECTED_MIN_TOOLS} tools across REGISTRATION_TOOLS, "
-        f"got {total}. Update README.md / CLAUDE.md tool counts."
+        f"got {total}. Update README.md / AGENTS.md tool counts."
     )
 
 
@@ -60,7 +58,7 @@ async def test_mcp_tool_count_matches_documented() -> None:
 # Env var wiring guard
 # ---------------------------------------------------------------------------
 
-# Documented env vars from README.md / CLAUDE.md / .env.example. Each entry
+# Documented env vars from README.md / AGENTS.md / .env.example. Each entry
 # is verified to be read via ``os.getenv`` (or ``os.environ.get``) somewhere
 # in the akosha package source tree.
 #
@@ -109,7 +107,7 @@ def _read_source_text() -> str:
 
 
 def test_documented_env_vars_are_wired() -> None:
-    """Every env var documented in README/CLAUDE.md must be read by package code."""
+    """Every env var documented in README/AGENTS.md must be read by package code."""
     src = _read_source_text()
     missing: list[str] = []
     for var in DOCUMENTED_ENV_VARS:
