@@ -29,12 +29,13 @@ from __future__ import annotations
 import base64
 import hashlib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from akosha.mcp.tools.agents_tools import register_agents_tools
-
+from akosha.mcp.tools.skill_tools import _STATIC_SKILLS, register_skill_tools
 
 # ---------------------------------------------------------------------------
 # Test fixtures: stand-in MCP app + signer state.
@@ -198,8 +199,7 @@ async def test_get_agent_content_hash_matches_body_bytes(
     declared_hash = result["metadata"]["content_hash"]
     expected = hashlib.sha256(body.encode("utf-8")).hexdigest()
     assert declared_hash == expected, (
-        f"content_hash mismatch: declared {declared_hash!r} but "
-        f"sha256(body)={expected!r}"
+        f"content_hash mismatch: declared {declared_hash!r} but sha256(body)={expected!r}"
     )
 
 
@@ -341,3 +341,95 @@ async def test_get_agent_returns_error_for_unknown_name(
 
     assert result.get("success") is False
     assert "not found" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# Skills tools after the migration onto mcp_common.skills_tools.
+# ---------------------------------------------------------------------------
+
+_SKILLS_CATALOG_DIR = Path(__file__).resolve().parents[2] / "akosha" / "mcp" / "skills_catalog"
+
+
+def _skills_app(
+    app_with_signer: tuple[_ToolRegistry, _StubSignerFeedState],
+) -> tuple[_ToolRegistry, _StubSignerFeedState]:
+    app, state = app_with_signer
+    register_skill_tools(app)
+    return app, state
+
+
+@pytest.mark.asyncio
+async def test_skill_tools_list_wire_name_and_unsigned_metadata(
+    app_with_signer: tuple[_ToolRegistry, _StubSignerFeedState],
+) -> None:
+    app, _ = _skills_app(app_with_signer)
+    entries = await app.get("akosha_list_skills")()
+
+    assert {entry["name"] for entry in entries} == {skill["name"] for skill in _STATIC_SKILLS}
+    by_name = {skill["name"]: skill for skill in _STATIC_SKILLS}
+    for entry in entries:
+        assert entry["server"] == "akosha"
+        assert entry["signature"] is None
+        assert entry["server_pubkey_id"] is None
+        body = (
+            (_SKILLS_CATALOG_DIR / by_name[entry["name"]]["body_filename"])
+            .read_text(encoding="utf-8")
+            .strip()
+        )
+        assert entry["content_hash"] == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_get_skill_is_signed_and_bumps_cycle_counter(
+    app_with_signer: tuple[_ToolRegistry, _StubSignerFeedState],
+) -> None:
+    app, state = _skills_app(app_with_signer)
+    fn = app.get("akosha_get_skill")
+    before = state.cycles_total
+
+    result = await fn(name="search-insights")
+
+    assert result.get("success") is True, result.get("error")
+    body = result["body"]
+    metadata = result["metadata"]
+    assert metadata["content_hash"] == hashlib.sha256(body.encode()).hexdigest()
+    assert metadata["signature"]
+    base64.b64decode(metadata["signature"], validate=True)
+    assert metadata["server_pubkey_id"] == state.signer.key_id
+    assert state.cycles_total == before + 1
+
+
+@pytest.mark.asyncio
+async def test_get_skill_rejects_forbidden_and_unknown_names(
+    app_with_signer: tuple[_ToolRegistry, _StubSignerFeedState],
+) -> None:
+    app, _ = _skills_app(app_with_signer)
+    fn = app.get("akosha_get_skill")
+
+    for bad_name in ("../../etc/passwd", "FOO", "a..b"):
+        result = await fn(name=bad_name)
+        assert result.get("success") is False
+        assert "error" in result
+
+    unknown = await fn(name="nonexistent-skill")
+    assert unknown.get("success") is False
+    assert "not found" in unknown["error"]
+
+
+@pytest.mark.asyncio
+async def test_skill_tools_without_signer_list_ok_get_errors() -> None:
+    from akosha.mcp import signer_feed
+
+    signer_feed._signer_state = None
+    try:
+        app = _ToolRegistry()
+        register_skill_tools(app)
+
+        listed = await app.get("akosha_list_skills")()
+        assert len(listed) == len(_STATIC_SKILLS)
+
+        result = await app.get("akosha_get_skill")(name="search-insights")
+        assert result.get("success") is False
+        assert "signer" in result["error"].lower()
+    finally:
+        signer_feed._signer_state = None
