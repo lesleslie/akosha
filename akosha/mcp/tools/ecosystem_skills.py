@@ -10,7 +10,8 @@ Plan references:
     * §11 H-1 (resilience requirements: 1s per-server timeout,
       circuit breaker, ``asyncio.gather(return_exceptions=True)``,
       partial-failure visibility)
-    * §11 M-6 (reconcile with installed files at ``~/.claude/skills/``)
+    * §11 M-6 (reconcile with installed files at ``~/.agents/skills/``
+      and its ``~/.claude/skills/`` mirror)
     * §11 F-2 (cursor-based pagination, day-1)
     * §5 task #5 (deterministic tie-break:
       ``(relevance DESC, server_key ASC, name ASC)``)
@@ -273,39 +274,72 @@ def _paginate(
     return payload, next_cursor, has_more
 
 
+# Installed-skill roots in host preference order: ~/.agents/skills is the
+# primary publish root (first in Pax's discovery order); ~/.claude/skills is
+# kept as a mirror while Claude Code remains a host. When the same skill is
+# present in both roots, the ~/.agents copy wins and the mirror copy is
+# skipped so the response never double-counts a skill.
+_INSTALLED_SKILL_ROOT_SPECS: tuple[str, ...] = (
+    "~/.agents/skills",
+    "~/.claude/skills",
+)
+
+
+def _installed_skill_roots() -> tuple[Path, ...]:
+    """Return the installed-skill roots in preference order, expanded at call time."""
+    return tuple(Path(spec).expanduser() for spec in _INSTALLED_SKILL_ROOT_SPECS)
+
+
 def _load_installed_skill_paths() -> list[Path]:
     """Return the paths of locally installed skills (M-6 reconciliation).
 
-    Reads ``~/.claude/skills/.install-manifest.json`` if present — the
-    manifest is the canonical source per plan §5 task #4 (B-3) — and
-    falls back to scanning the directory. Each entry becomes a stub
+    Scans ``~/.agents/skills/`` (primary publish root) and then
+    ``~/.claude/skills/`` (mirror while Claude Code is a host). In each
+    root, reads ``.install-manifest.json`` if present — the manifest is
+    the canonical source per plan §5 task #4 (B-3) — and falls back to
+    scanning the directory. Deduplicates by resolved path and by skill
+    directory name, so a skill installed to both roots is reported once
+    and the ``~/.agents`` copy is preferred. Each entry becomes a stub
     :class:`SkillMetadata` so the federation response can surface
     "installed but no longer in any server's catalog" entries as
     ``content_type: 'skill'`` with an ``archived`` tag.
     """
-    skills_dir = Path("~/.claude/skills").expanduser()
-    if not skills_dir.is_dir():
-        return []
     paths: list[Path] = []
-    manifest_path = skills_dir / ".install-manifest.json"
-    if manifest_path.is_file():
-        try:
-            import json
+    seen_paths: set[Path] = set()
+    seen_names: set[str] = set()
 
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except OSError, ValueError:
-            manifest = {}
-        if isinstance(manifest, dict):
-            for entry in manifest.values():
-                if isinstance(entry, dict):
-                    raw_path = entry.get("install_path")
-                    if isinstance(raw_path, str):
-                        path = Path(raw_path).expanduser()
-                        if path.is_file():
-                            paths.append(path)
-    for child in skills_dir.glob("*/SKILL.md"):
-        if child.is_file() and child not in paths:
-            paths.append(child)
+    def _add(path: Path) -> None:
+        if not path.is_file():
+            return
+        resolved = path.resolve()
+        if resolved in seen_paths:
+            return
+        name = path.parent.name
+        if name in seen_names:
+            return
+        seen_paths.add(resolved)
+        seen_names.add(name)
+        paths.append(path)
+
+    for skills_dir in _installed_skill_roots():
+        if not skills_dir.is_dir():
+            continue
+        manifest_path = skills_dir / ".install-manifest.json"
+        if manifest_path.is_file():
+            try:
+                import json
+
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except OSError, ValueError:
+                manifest = {}
+            if isinstance(manifest, dict):
+                for entry in manifest.values():
+                    if isinstance(entry, dict):
+                        raw_path = entry.get("install_path")
+                        if isinstance(raw_path, str):
+                            _add(Path(raw_path).expanduser())
+        for child in sorted(skills_dir.glob("*/SKILL.md")):
+            _add(child)
     return paths
 
 
@@ -420,10 +454,12 @@ def register_ecosystem_skills(
             limit: max entries per page (default 20, max 100).
             cursor: opaque pagination cursor returned by a previous call.
             include_installed: when ``True``, locally installed skills
-                (``~/.claude/skills/<server>-*/SKILL.md``) are merged
-                into the response so the picker can surface them even
-                when the originating server has dropped them from its
-                catalog (M-6).
+                (``~/.agents/skills/<server>-*/SKILL.md`` and its
+                ``~/.claude/skills/`` mirror, deduplicated with
+                ``~/.agents`` preferred) are merged into the response so
+                the picker can surface them even when the originating
+                server has dropped them from its catalog (M-6). When
+                ``False``, both roots are skipped.
 
         Returns:
             dict matching :class:`EcosystemSkillsResponse` (``data``,

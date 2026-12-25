@@ -400,3 +400,121 @@ def test_federation_server_count_is_4() -> None:
     removed on 2026-09-26.
     """
     assert len(FEDERATION_SERVERS) == 4
+
+
+class TestInstalledSkillRoots:
+    """REQ-HOSTINT-003: reconcile ~/.agents/skills and ~/.claude/skills."""
+
+    def _write_skill(self, root: Path, dirname: str, description: str) -> None:
+        skill_dir = root / dirname
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\ndescription: {description}\n---\n# {dirname}\n",
+            encoding="utf-8",
+        )
+
+    async def _call_with_payloads(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        payloads: dict[str, list[dict[str, Any]]],
+        *,
+        include_installed: bool = True,
+    ) -> dict[str, Any]:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        mock_client = _build_mock_post(payloads)
+        app = _DummyFastMCP()
+        cache = EcosystemSkillsCache(path=tmp_path / "cache.json", ttl_seconds=60)
+        circuit = EcosystemCircuitRegistry()
+        register_ecosystem_skills(
+            app,
+            cache=cache,
+            circuit=circuit,
+            http_client_factory=_http_client_factory(mock_client),
+        )
+        cache.invalidate()
+        fn = app.registered["akosha_list_ecosystem_skills"]
+        return await fn(include_installed=include_installed)
+
+    async def _call_with_empty_servers(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> dict[str, Any]:
+        return await self._call_with_payloads(
+            tmp_path,
+            monkeypatch,
+            {srv.server_key: [] for srv in FEDERATION_SERVERS},
+        )
+
+    def test_installed_skill_in_agents_root_only(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._write_skill(tmp_path / ".agents" / "skills", "akosha-agents-only", "from agents")
+        result = asyncio.run(self._call_with_empty_servers(tmp_path, monkeypatch))
+        names = [entry["name"] for entry in result["data"]]
+        assert names == ["agents-only"]
+        assert result["data"][0]["description"] == "from agents"
+
+    def test_installed_skill_in_claude_root_only(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._write_skill(tmp_path / ".claude" / "skills", "akosha-claude-only", "from claude")
+        result = asyncio.run(self._call_with_empty_servers(tmp_path, monkeypatch))
+        names = [entry["name"] for entry in result["data"]]
+        assert names == ["claude-only"]
+        assert result["data"][0]["description"] == "from claude"
+
+    def test_installed_skill_in_both_roots_deduplicated_preferring_agents(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._write_skill(tmp_path / ".agents" / "skills", "akosha-shared", "from agents")
+        self._write_skill(tmp_path / ".claude" / "skills", "akosha-shared", "from claude")
+        self._write_skill(tmp_path / ".claude" / "skills", "akosha-mirror-only", "mirror only")
+        result = asyncio.run(self._call_with_empty_servers(tmp_path, monkeypatch))
+        by_name = {entry["name"]: entry for entry in result["data"]}
+        assert set(by_name) == {"shared", "mirror-only"}
+        assert by_name["shared"]["description"] == "from agents"
+        assert len(result["data"]) == 2
+        assert [entry["name"] for entry in result["data"]] == [
+            "mirror-only",
+            "shared",
+        ]
+
+    def test_installed_skills_merge_with_advertised_and_respect_include_flag(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._write_skill(
+            tmp_path / ".agents" / "skills",
+            "akosha-installed-only",
+            "installed only",
+        )
+        payloads: dict[str, list[dict[str, Any]]] = {
+            srv.server_key: [] for srv in FEDERATION_SERVERS
+        }
+        payloads["akosha"] = [_seed_metadata("akosha", "akosha-live-skill")]
+
+        result = asyncio.run(
+            self._call_with_payloads(tmp_path, monkeypatch, payloads)
+        )
+        assert [entry["name"] for entry in result["data"]] == [
+            "akosha-live-skill",
+            "installed-only",
+        ]
+
+        skipped = asyncio.run(
+            self._call_with_payloads(
+                tmp_path, monkeypatch, payloads, include_installed=False
+            )
+        )
+        assert [entry["name"] for entry in skipped["data"]] == [
+            "akosha-live-skill"
+        ]
