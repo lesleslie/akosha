@@ -212,7 +212,7 @@ class AkoshaApplication:
 
         try:
             await get_embedding_service().initialize()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: embedding init failure falls back to the default dimension
             logger.warning(
                 "Embedding service init failed (%s); HotStore will fall back to default dim",
                 exc,
@@ -220,7 +220,7 @@ class AkoshaApplication:
 
         try:
             resolved_dim = resolve_embedding_dim(get_embedding_service())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: embedding dimension resolution failure falls back to the fleet contract
             logger.warning(
                 "Embedding dimension resolution failed (%s); falling back to the fleet contract",
                 exc,
@@ -244,7 +244,7 @@ class AkoshaApplication:
                 resolved_dim,
                 hot_cfg["backend"],
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: HotStore init failure degrades search to fallback
             # NOTE (2026-09-27 security review): asyncpg exceptions may
             # embed the connection DSN in str(exc) — redact before logging.
             logger.warning(
@@ -320,7 +320,7 @@ class AkoshaApplication:
                 bodai_cfg=_cfg.bodai_tool_invocation_subscriber,
             )
             await start_event_subscriber(self.websocket_invocations_subscriber)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: subscriber init failure disables the subscriber
             logger.warning("WebSocketInvocationsSubscriber init failed: %s", exc)
             self.websocket_invocations_subscriber = None
 
@@ -393,7 +393,7 @@ class AkoshaApplication:
 
         try:
             sub = get_config().websocket_invocations_subscriber
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: subscriber config load failure falls back to disabled
             logger.warning(
                 "Could not load websocket_invocations_subscriber config (%s); subscriber disabled",
                 exc,
@@ -420,7 +420,7 @@ class AkoshaApplication:
 
         try:
             sub = get_config().bodai_tool_invocation_subscriber
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: bodai subscriber config load failure falls back to disabled
             logger.warning(
                 "Could not load bodai_tool_invocation_subscriber config (%s); subscriber disabled",
                 exc,
@@ -469,7 +469,7 @@ class AkoshaApplication:
 
         try:
             hot = get_config().hot
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: hot-store config load failure falls back to in-memory default
             logger.warning(
                 "Could not load hot-store config (%s); hot_store defaults to "
                 "duckdb-memory in-memory",
@@ -527,7 +527,7 @@ class AkoshaApplication:
                 )
             else:
                 logger.debug("EventBridge publisher not wired (opt-out or runtime unavailable)")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: EventBridge wiring failure continues without publisher
             logger.warning(
                 "EventBridge wiring failed (%s); continuing without publisher",
                 exc,
@@ -567,7 +567,7 @@ class AkoshaApplication:
         if self.websocket_invocations_subscriber is not None:
             try:
                 await self.websocket_invocations_subscriber.stop()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: subscriber stop failure during shutdown is logged
                 logger.warning("WebSocketInvocationsSubscriber stop failed: %s", exc)
             self.websocket_invocations_subscriber = None
 
@@ -576,7 +576,7 @@ class AkoshaApplication:
             try:
                 await self.hot_store.close()
                 logger.info("HotStore closed")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: HotStore close failure during shutdown is logged
                 logger.warning("HotStore close failed: %s", exc)
             self.hot_store = None
 
@@ -585,7 +585,7 @@ class AkoshaApplication:
             try:
                 await self.warm_store.close()
                 logger.info("WarmStore closed")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: WarmStore close failure during shutdown is logged
                 # NOTE (2026-09-27 security review): redact DSN from
                 # the rendered exception before persisting to log sinks.
                 logger.warning(

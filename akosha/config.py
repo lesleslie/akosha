@@ -997,7 +997,7 @@ def load_config_from_file(config_path: str) -> dict[str, Any]:
             config: dict[str, Any] = yaml.safe_load(f) or {}
         logger.info(f"Loaded configuration from {config_path}")
         return config
-    except Exception as e:
+    except (OSError, yaml.YAMLError, UnicodeDecodeError) as e:
         logger.error(f"Failed to load config from {config_path}: {e}")
         return {}
 
@@ -1022,7 +1022,7 @@ def validate_storage_config(config: AkoshaConfig) -> dict[str, bool]:
                 warm_path.mkdir(parents=True, exist_ok=True)
                 results["warm"] = True
                 logger.info(f"Created warm storage directory: {warm_path}")
-            except Exception as e:
+            except OSError as e:
                 results["warm"] = False
                 logger.error(f"Cannot create warm storage directory {warm_path}: {e}")
         else:
@@ -1040,7 +1040,7 @@ def validate_storage_config(config: AkoshaConfig) -> dict[str, bool]:
                     wal_path.mkdir(parents=True, exist_ok=True)
                     results["wal"] = True
                     logger.info(f"Created WAL directory: {wal_path}")
-                except Exception as e:
+                except OSError as e:
                     results["wal"] = False
                     logger.error(f"Cannot create WAL directory {wal_path}: {e}")
             else:

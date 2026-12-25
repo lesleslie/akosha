@@ -56,7 +56,7 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     try:
         module = importlib.import_module(module_path)
-    except Exception as exc:  # pragma: no cover - optional dependencies
+    except ImportError as exc:  # pragma: no cover - optional dependencies
         logger.warning("akosha.cli.lazy_import_failed: %s", exc)
         return None
     return getattr(module, name)
@@ -163,7 +163,7 @@ class AkoshaCLI(OneiricCLIBase):
                         "status": "fail",
                         "detail": f"warm path not writable ({warm_path}): {exc}",
                     }
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: doctor check reports any probe failure as a failed check  # pragma: no cover - defensive
             checks["storage_paths"] = {
                 "status": "fail",
                 "detail": f"config load failed: {exc}",
@@ -186,7 +186,7 @@ class AkoshaCLI(OneiricCLIBase):
                     "status": "ok",
                     "detail": f"registered modes: {sorted(modes)}",
                 }
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: doctor check reports any mode-registry failure as a failed check  # pragma: no cover - defensive
             checks["mode_registry"] = {
                 "status": "fail",
                 "detail": f"mode registry probe failed: {exc}",
@@ -199,7 +199,7 @@ class AkoshaCLI(OneiricCLIBase):
                 "status": "ok",
                 "detail": f"mode={cfg.mode} env={cfg.environment}",
             }
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: doctor check reports any config-load failure as a failed check  # pragma: no cover - defensive
             checks["config_load"] = {
                 "status": "fail",
                 "detail": f"config load failed: {exc}",
@@ -230,7 +230,7 @@ class AkoshaCLI(OneiricCLIBase):
             snapshot["mode"] = cfg.mode
             snapshot["environment"] = cfg.environment
             snapshot["storage_backend"] = cfg.hot.backend
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: liveness snapshot reports config load failures as degraded
             snapshot["status"] = "degraded"
             snapshot["mode"] = None
             snapshot["environment"] = None
@@ -241,7 +241,7 @@ class AkoshaCLI(OneiricCLIBase):
             from akosha.modes import list_modes
 
             snapshot["modes_available"] = sorted(list_modes())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: liveness snapshot reports mode registry failures as degraded
             snapshot["status"] = "degraded"
             snapshot["modes_error"] = str(exc)
 
@@ -346,7 +346,7 @@ def _load_config(config_path: str) -> dict[str, Any]:
     except ImportError:
         typer.echo("⚠️  PyYAML not installed, ignoring config file", err=True)
         return {}
-    except Exception as e:
+    except (OSError, yaml.YAMLError, UnicodeDecodeError) as e:
         typer.echo(f"⚠️  Failed to load config: {e}", err=True)
         return {}
 
@@ -417,7 +417,7 @@ def _resolve_mode(cli_mode: str | None) -> str:
         from akosha.config import get_config
 
         configured = (get_config().mode or "").strip()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - cli_top_level: CLI mode resolution falls back to lite when layered config cannot be read
         logger.warning("Could not read the configured mode (%s); falling back to lite", exc)
         configured = ""
     return configured or "lite"

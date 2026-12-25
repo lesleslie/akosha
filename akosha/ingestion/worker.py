@@ -212,7 +212,7 @@ class IngestionWorker:
             obj_prefixes = await self._collect_upload_prefixes(upload_prefix, system_id)
             return await self._process_upload_prefixes(system_id, obj_prefixes)
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - background_task: per-system upload scan failure logs and returns empty list
             logger.error(f"Failed to scan system {system_id}: {e}")
             return []
 
@@ -601,7 +601,7 @@ class IngestionWorker:
                 await self.hot_store.insert(record)
                 new_count += 1
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001, RUF100 - background_task: per-conversation processing failure increments the error count
                 logger.error(f"Failed to process conversation: {e}")
                 error_count += 1
 

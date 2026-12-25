@@ -102,7 +102,7 @@ def apply_query_log(conn: Executable | None, source: str) -> Path | None:
         # injection surface even though the path comes from the
         # environment.
         conn.execute("SET log_query_path = ?", [str(log_path)])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: optional DuckDB query logging is best-effort and continues unlogged
         logger.warning(
             "duckdb query log could not be enabled on the %s connection (%s); continuing unlogged",
             source,

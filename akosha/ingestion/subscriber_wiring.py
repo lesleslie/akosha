@@ -94,7 +94,7 @@ def build_event_subscribers(
         from akosha.ingestion.websocket_invocations_subscriber import (
             WebSocketInvocationsSubscriber,
         )
-    except Exception as exc:  # pragma: no cover - import-time failure
+    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: optional subscriber stack is disabled when its imports fail  # pragma: no cover - import-time failure
         logger.warning("Event subscriber imports failed (%s); subscriber disabled", exc)
         return None
 
@@ -152,7 +152,7 @@ async def start_event_subscriber(subscriber: Any | None) -> bool:
         return False
     try:
         await subscriber.start()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: subscriber start must not take the server down
         logger.warning("Event subscriber start failed (%s)", exc)
         return False
     running = _subscriber_running(subscriber)
@@ -171,5 +171,5 @@ async def stop_event_subscriber(subscriber: Any | None) -> None:
         return
     try:
         await subscriber.stop()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: subscriber stop must never raise
         logger.warning("Event subscriber stop failed (%s)", exc)

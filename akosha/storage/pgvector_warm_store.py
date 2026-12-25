@@ -188,7 +188,7 @@ class PgvectorWarmStore:
                 # must not leave pools open against Postgres.
                 try:
                     await self.close()
-                except Exception:
+                except Exception:  # noqa: BLE001, RUF100 - background_task: best-effort pool cleanup while store init unwinds
                     logger.warning(
                         "akosha.pgvector_warm_store.close_failed: the adapters "
                         "this loop touched may still hold a Postgres pool",
@@ -435,7 +435,7 @@ class PgvectorWarmStore:
         for shard_id, adapter in self._adapters.items():
             try:
                 await adapter.cleanup()
-            except BaseException as e:  # pragma: no cover - cleanup best-effort
+            except BaseException as e:  # noqa: BLE001, RUF100 - background_task: per-shard pool cleanup is best-effort and must not strand other shards  # pragma: no cover - cleanup best-effort
                 # NOTE (2026-09-27 security review): str(e) may contain
                 # the connection DSN — redact before logging.
                 logger.warning(

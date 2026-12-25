@@ -352,7 +352,7 @@ def _declared_pairs() -> list[tuple[str, str]]:
         from akosha.config import get_config
 
         raw = get_config().spans_substrate.declared_pairs
-    except Exception as exc:  # pragma: no cover - settings unavailable
+    except Exception as exc:  # noqa: BLE001, RUF100 - mcp_tool_handler: tool group registration falls back to no declared pairs when settings are unavailable  # pragma: no cover - settings unavailable
         logger.warning("spans_substrate.declared_pairs unavailable: %s", exc)
         return []
     if not raw:
@@ -418,7 +418,7 @@ async def _try_create_hot_store():
         store = create_hot_store()
         await store.initialize()
         return store
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - mcp_tool_handler: shared hot-store fallback treats store creation failure as unavailable
         logger.debug("create_hot_store() failed: %s", exc)
         return None
 
@@ -435,7 +435,7 @@ def _get_shared_kg_builder():
         from akosha.mcp.server import get_shared_kg_builder
 
         return get_shared_kg_builder()
-    except Exception:
+    except Exception:  # noqa: BLE001, RUF100 - mcp_tool_handler: shared knowledge-graph builder lookup treats failure as unavailable
         return None
 
 
@@ -451,7 +451,7 @@ def _get_shared_analytics_service():
         from akosha.mcp.server import get_shared_analytics_service
 
         return get_shared_analytics_service()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - mcp_tool_handler: shared analytics service lookup treats failure as unavailable
         logger.debug("Shared analytics service lookup failed: %s", exc)
         return None
 

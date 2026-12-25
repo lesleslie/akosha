@@ -48,6 +48,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from google.protobuf.message import DecodeError
 from oneiric.core.lifecycle import LifecycleError
 
 from akosha.observability import otlp_metrics
@@ -590,7 +591,7 @@ class OTLPReceiver:
         request = trace_service_pb2.ExportTraceServiceRequest()
         try:
             request.ParseFromString(body)
-        except Exception:
+        except DecodeError:
             logger.warning("akosha.otlp_receiver.http_body_undecodable bytes=%s", len(body))
             otlp_metrics.http_body_undecodable_total.inc()
             return {"inserted": 0, "deduped": 0, "rejected": 0}
@@ -619,7 +620,7 @@ class OTLPReceiver:
         try:
             await self._hot_store.insert_dlq_rows(rows)
             otlp_metrics.dlq_inserts_total.inc(len(rows))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: DLQ write failure is logged and must not abort the batch
             self.dlq_insert_failed_total += 1
             self.last_error_at = time.time()
             otlp_metrics.dlq_insert_failed_total.inc()
@@ -656,7 +657,7 @@ class OTLPReceiver:
         request = metrics_service_pb2.ExportMetricsServiceRequest()
         try:
             request.ParseFromString(body)
-        except Exception:
+        except DecodeError:
             logger.warning("akosha.otlp_metrics.http_body_undecodable bytes=%s", len(body))
             otlp_metrics.http_body_undecodable_total.inc()
             return {
@@ -876,7 +877,7 @@ class OTLPReceiver:
             table = getattr(self._hot_store, "metrics_substrate_table", "metrics_substrate")
             try:
                 exists = await self._hot_store.table_exists(table)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: substrate readiness probe treats table-exists errors as not ready
                 exists = False
                 detail = f"the substrate table probe raised: {exc}"
             if not exists and not detail:
@@ -972,7 +973,7 @@ class OTLPReceiver:
         try:
             await self._hot_store.insert_dlq_rows(rows)
             otlp_metrics.dlq_inserts_total.inc(len(rows))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: DLQ write failure is logged and must not abort the batch
             self.dlq_insert_failed_total += 1
             self.last_error_at = time.time()
             otlp_metrics.dlq_insert_failed_total.inc()
@@ -1593,7 +1594,7 @@ def _number_rows(
                 timestamp=_point_timestamp(data_point),
                 temporality=temporality,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: unrenderable metric point is quarantined instead of failing the batch
             rows.append(_unrenderable_metric_row(metric_name, context, exc))
             continue
         row["value_sum"] = value
@@ -1644,7 +1645,7 @@ def _histogram_rows(
                 "explicit_bounds": [float(bound) for bound in data_point.explicit_bounds],
                 "bucket_counts": [int(count) for count in data_point.bucket_counts],
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: unrenderable metric point is quarantined instead of failing the batch
             rows.append(_unrenderable_metric_row(metric_name, context, exc))
             continue
         rows.append(row)
@@ -1697,7 +1698,7 @@ def _exponential_histogram_rows(
                     "bucket_counts": [int(count) for count in data_point.negative.bucket_counts],
                 },
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: unrenderable metric point is quarantined instead of failing the batch
             rows.append(_unrenderable_metric_row(metric_name, context, exc))
             continue
         rows.append(row)
@@ -1736,7 +1737,7 @@ def _summary_rows(
             )
             row["value_sum"] = float(data_point.sum)
             row["value_count"] = int(data_point.count)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: unrenderable metric point is quarantined instead of failing the batch
             rows.append(_unrenderable_metric_row(metric_name, context, exc))
             continue
         rows.append(row)
@@ -1908,7 +1909,7 @@ def _extract_spans(batch: Any) -> list[dict[str, Any]]:
             for span in getattr(scope_spans, "spans", None) or []:
                 try:
                     rows.append(_proto_to_dict(span, resource_attrs))
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001, RUF100 - background_task: unrenderable span is quarantined instead of failing the batch
                     # One unrenderable span must not fail the whole Export
                     # RPC. An exception here escapes the gRPC servicer, gRPC
                     # answers UNKNOWN, and the producer drops the ENTIRE

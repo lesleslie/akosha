@@ -221,7 +221,7 @@ class CodeGraphIngester:
 
             return new_graphs
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - background_task: code-graph discovery failure logs and returns empty list
             logger.warning(f"Error discovering code graphs: {e}")
             return []
 
@@ -293,7 +293,7 @@ class CodeGraphIngester:
 
             return True
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - background_task: code-graph ingestion failure logs and returns False
             logger.warning(f"Error ingesting code graph: {e}")
             return False
 

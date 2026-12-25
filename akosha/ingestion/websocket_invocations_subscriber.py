@@ -187,7 +187,7 @@ class WebSocketInvocationsSubscriber:
 
         try:
             await self._bodai_subscriber.start()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: bodai subscriber start failure disables the push source
             logger.warning(
                 "WebSocketInvocationsSubscriber: bodai subscriber start failed: %s",
                 exc,
@@ -213,7 +213,7 @@ class WebSocketInvocationsSubscriber:
         if self._bodai_subscriber is not None:
             try:
                 await self._bodai_subscriber.stop()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: bodai subscriber stop failure is logged and swallowed
                 logger.warning(
                     "WebSocketInvocationsSubscriber: bodai subscriber stop failed: %s",
                     exc,
@@ -225,7 +225,7 @@ class WebSocketInvocationsSubscriber:
                 await self._task
             except asyncio.CancelledError:
                 pass
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: awaiting a cancelled subscriber task logs any task exception
                 logger.warning("WebSocketInvocationsSubscriber task raised: %s", exc)
         self._task = None
         self._source = None

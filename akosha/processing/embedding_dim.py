@@ -90,7 +90,7 @@ def _probed_dimension(embedding_service: object) -> int | None:
     if callable(dim_attr):
         try:
             live_dim = dim_attr()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: probing the embedding service dimension falls back when the call raises
             logger.debug(
                 "akosha.embedding_dim.dimension_call_failed",
                 extra={"error": str(exc)},
@@ -115,7 +115,7 @@ def _backend_name(embedding_service: object) -> str | None:
         return None
     try:
         name = backend_name()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: probing the embedding service backend name falls back when the call raises
         logger.debug(
             "akosha.embedding_dim.backend_name_failed",
             extra={"error": str(exc)},

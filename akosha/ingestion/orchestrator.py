@@ -53,7 +53,7 @@ class BootstrapOrchestrator:
                 self.logger.info("Successfully triggered ingestion via Mahavishnu")
                 return True
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - background_task: Mahavishnu trigger failure activates local fallback mode
             self.logger.warning(
                 f"Failed to trigger ingestion via Mahavishnu: {e!s}. Switching to fallback mode."
             )
@@ -100,7 +100,7 @@ class BootstrapOrchestrator:
 
         try:
             ping_result = await ping()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: Mahavishnu ping failure reports degraded status
             # Audit M3: surface the failure as status="degraded".
             # KeyboardInterrupt and other BaseException subclasses
             # are NOT caught here (Exception, not BaseException).

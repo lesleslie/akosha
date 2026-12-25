@@ -81,7 +81,7 @@ class AkoshaShell(AdminShell):
         """
         try:
             return importlib.metadata.version("akosha")
-        except Exception:
+        except Exception:  # noqa: BLE001, RUF100 - tui_handler: interactive shell version lookup failure falls back to unknown
             return "unknown"
 
     def _get_adapters_info(self) -> list[str]:
@@ -352,7 +352,7 @@ Type 'help()' for Python help or '%help_shell' for shell commands
                     },
                 )
                 logger.info("✅ Session tracking enabled via Session-Buddy MCP")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001, RUF100 - tui_handler: session-start notification failure must not break the interactive shell
                 logger.warning(f"⚠️ Failed to emit session start event: {e}")
         else:
             logger.info("ℹ️ Session-Buddy MCP unavailable - session tracking disabled")  # noqa: RUF001
@@ -370,7 +370,7 @@ Type 'help()' for Python help or '%help_shell' for shell commands
                     metadata={"component_name": self._get_component_name()},
                 )
                 logger.info("✅ Session end event emitted")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001, RUF100 - tui_handler: session-end notification failure must not break the interactive shell
                 logger.warning(f"⚠️ Failed to emit session end event: {e}")
 
         # Call parent stop method

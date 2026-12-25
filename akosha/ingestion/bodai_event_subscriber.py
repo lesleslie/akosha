@@ -624,7 +624,7 @@ class BodaiToolInvocationSubscriber:
         # it and leave _running=False so the orchestrator falls back.
         try:
             await self._ensure_consumer_group(client, start_id=watermark or "0")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: Redis consumer-group setup failure falls back to polling
             logger.warning(
                 "akosha.bodai_subscriber.fallback_to_poll: xgroup_create failed: %s",
                 exc,
@@ -682,7 +682,7 @@ class BodaiToolInvocationSubscriber:
                 await self._task
             except asyncio.CancelledError:
                 pass
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: awaiting a cancelled subscriber task logs any task exception
                 logger.warning("BodaiToolInvocationSubscriber task raised: %s", exc)
         self._task = None
         self._maintenance_active = False
@@ -695,7 +695,7 @@ class BodaiToolInvocationSubscriber:
                     await maintenance
                 except asyncio.CancelledError:
                     pass
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001, RUF100 - background_task: awaiting a cancelled maintenance task logs any task exception
                     logger.warning("BodaiToolInvocationSubscriber maintenance task raised: %s", exc)
             elif not maintenance.cancelled():
                 exc = maintenance.exception()
@@ -709,14 +709,14 @@ class BodaiToolInvocationSubscriber:
         if client is not None:
             try:
                 await client.aclose()
-            except Exception:
+            except Exception:  # noqa: BLE001, RUF100 - background_task: best-effort close of the Redis client on stop
                 with contextlib.suppress(Exception):
                     await client.close()
             self._redis_client = None
         if maintenance_client is not None and maintenance_client is not client:
             try:
                 await maintenance_client.aclose()
-            except Exception:
+            except Exception:  # noqa: BLE001, RUF100 - background_task: best-effort close of the maintenance Redis client on stop
                 with contextlib.suppress(Exception):
                     await maintenance_client.close()
         if not self._consumer_name_supplied:
@@ -746,7 +746,7 @@ class BodaiToolInvocationSubscriber:
                 1,
                 consumername=name,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: pending-count lookup failure leaves the consumer registered
             logger.warning(
                 "akosha.bodai_subscriber: could not read pending count for "
                 "consumer %s (%s); leaving it registered",
@@ -831,7 +831,7 @@ class BodaiToolInvocationSubscriber:
                 "SELECT metadata FROM conversations WHERE conversation_id = ?",
                 [WATERMARK_CONVERSATION_ID],
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: watermark read failure is logged and treated as no watermark
             logger.warning("BodaiToolInvocationSubscriber: watermark read failed: %s", exc)
             return None
         if not row:
@@ -895,7 +895,7 @@ class BodaiToolInvocationSubscriber:
                 ),
                 timeout=VERIFICATION_TIMEOUT_SECONDS,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: stored-conversation verification failure is treated as not stored
             logger.warning(
                 "akosha.bodai_subscriber: could not verify whether %s is "
                 "stored; treating it as not stored: %s",
@@ -1103,7 +1103,7 @@ class BodaiToolInvocationSubscriber:
                 start_id=self._claim_cursor,
                 count=RETRY_CLAIM_COUNT,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: xautoclaim failure skips retries for this round
             logger.warning(
                 "akosha.bodai_subscriber: xautoclaim failed (%s); pending "
                 "entries will not be retried this round",
@@ -1153,7 +1153,7 @@ class BodaiToolInvocationSubscriber:
             await self._cleanup_stale_consumers(client)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: consumer maintenance failure is logged and swallowed
             logger.warning(
                 "akosha.bodai_subscriber: consumer maintenance failed: %s",
                 exc,
@@ -1209,7 +1209,7 @@ class BodaiToolInvocationSubscriber:
             rows = xinfo(STREAM_NAME, self._consumer_group)
             if inspect.isawaitable(rows):
                 rows = await rows
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: xinfo consumers failure skips stale-consumer cleanup
             if _is_missing_group(exc):
                 return 0
             logger.warning(
@@ -1229,7 +1229,7 @@ class BodaiToolInvocationSubscriber:
         for page in _batched(names, max(1, page_size)):
             try:
                 await self._delete_consumer_page(client, page)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: stale-consumer page deletion failure stops cleanup
                 logger.warning(
                     "akosha.bodai_subscriber: failed to delete a page of stale "
                     "consumers (%s); stopping cleanup after %d",
@@ -1426,7 +1426,7 @@ class BodaiToolInvocationSubscriber:
             )
             await self._note_index_failure(client, message_id, reason="timeout")
             return
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: per-event indexing failure is handled by the retry path
             if await self._conversation_is_stored(
                 event_id,
                 content=self._build_content(inner_payload, topic=topic),
@@ -1798,7 +1798,7 @@ class BodaiToolInvocationSubscriber:
                     metadata={"last_message_id": message_id},
                 )
                 await self._hot_store.insert(record)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: watermark update failure is logged and swallowed
                 logger.warning(
                     "akosha.bodai_subscriber: watermark update failed (message_id=%s): %s",
                     message_id,
@@ -1809,7 +1809,7 @@ class BodaiToolInvocationSubscriber:
         """XACK the message; log + swallow transport errors."""
         try:
             await client.xack(STREAM_NAME, self._consumer_group, message_id)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: xack failure is logged and swallowed
             logger.warning(
                 "akosha.bodai_subscriber: xack failed for message_id=%s: %s",
                 message_id,

@@ -112,7 +112,7 @@ def _copy_dir_contents(src: Path, dest: Path) -> tuple[int, int]:
                 migrated += 1
             else:
                 skipped += 1
-        except Exception:
+        except OSError, shutil.Error:
             skipped += 1
     return migrated, skipped
 

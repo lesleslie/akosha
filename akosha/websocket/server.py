@@ -320,7 +320,7 @@ class AkoshaWebSocketServer(WebSocketServer):
                 "patterns": [],
                 "count": 0,
             }
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - background_task: websocket analytics handler returns an error payload instead of breaking the connection
             logger.error(f"Error getting patterns: {e}")
             return {"category": category, "error": str(e)}
 
@@ -336,7 +336,7 @@ class AkoshaWebSocketServer(WebSocketServer):
                 "anomalies": [],
                 "count": 0,
             }
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - background_task: websocket analytics handler returns an error payload instead of breaking the connection
             logger.error(f"Error getting anomalies: {e}")
             return {"error": str(e)}
 

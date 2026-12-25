@@ -212,7 +212,7 @@ class AgingService:
                 if idx % 100 == 0:
                     logger.info(f"Migration progress: {idx}/{total_records} records")
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001, RUF100 - background_task: per-record migration failure increments stats and continues
                 stats.errors += 1
                 logger.error(
                     f"Failed to migrate record {hot_record.get('conversation_id', 'unknown')}: {e}"
@@ -320,7 +320,7 @@ class AgingService:
                 if batch_end % 5000 == 0 or batch_end == total_records:
                     logger.info(f"Migration progress: {batch_end}/{total_records} records")
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001, RUF100 - background_task: batch migration failure increments stats and continues
                 stats.errors += len(batch)
                 logger.error(f"Batch migration failed for records {batch_start}-{batch_end}: {e}")
 

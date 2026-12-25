@@ -211,7 +211,7 @@ def validate_token(token: str) -> bool:
         except jwt.InvalidTokenError as e:
             logger.debug(f"JWT validation failed: {e}")
             # Fall through to API token validation
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: auth validation fails closed on unexpected token errors
             logger.error(f"Token validation error: {e}")
             return False
 
@@ -226,7 +226,7 @@ def validate_token(token: str) -> bool:
     # Constant-time comparison to prevent timing attacks
     try:
         return secrets.compare_digest(token, api_token)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: API token comparison fails closed on comparison errors
         logger.error(f"API token validation error: {e}")
         return False
 

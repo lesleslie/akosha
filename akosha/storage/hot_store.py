@@ -408,7 +408,7 @@ class HotStore(DuckdbHotStore):
             try:
                 conn.execute(ddl)
                 logger.info(f"Created {name} index")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001, RUF100 - background_task: optional code-graph index creation is best-effort at store init
                 logger.warning(f"{name} index creation failed: {e}")
 
     async def store_code_graph(

@@ -247,7 +247,7 @@ class AuditLogger:
                 self.log_file,
                 json.dumps(audit_entry) + "\n",
             )
-        except Exception as e:
+        except (OSError, TypeError, ValueError) as e:
             logger.error(f"Failed to write audit log: {e}")
 
         # Also log to application logger

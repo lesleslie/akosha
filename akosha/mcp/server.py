@@ -43,7 +43,7 @@ try:
         importlib.util.find_spec("fastmcp.server.middleware.rate_limiting") is not None
     )
     SERVERPANELS_AVAILABLE = importlib.util.find_spec("mcp_common.ui") is not None
-except Exception:
+except Exception:  # noqa: BLE001, RUF100 - background_task: optional dependency availability checks fall back to unavailable at import time
     MCP_COMMON_AVAILABLE = False
     RATE_LIMITING_AVAILABLE = False
     SERVERPANELS_AVAILABLE = False
@@ -303,7 +303,7 @@ async def _compute_health_body_and_status() -> tuple[dict[str, Any], int]:
 
     try:
         checks = await _health_probe_fn()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: health endpoint reports a raising probe as degraded instead of 500
         # Probe contract is "return a dict" but tools raise; surface
         # the exception as a degraded verdict rather than 500ing the
         # /health route (the load balancer would mark every pod down
@@ -671,7 +671,7 @@ async def _metrics_feed_state(receiver: Any, hot_store: Any) -> HealthFeedState:
             from akosha.storage.metrics_query import count_metrics_points
 
             entities_count = await count_metrics_points(hot_store)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: metrics feed read failure is recorded on the health feed
         if _is_missing_table_error(exc, "metrics_substrate"):
             # Valid empty state on an older oneiric without the metrics
             # substrate DDL: zero persisted rows, not a feed read error.
@@ -806,7 +806,7 @@ async def _code_graphs_feed_state(hot_store: Any) -> tuple[HealthFeedState, bool
     try:
         if isinstance(hot_store, HotStore):
             code_graphs_count = len(await hot_store.list_code_graphs(limit=1000))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: code-graphs feed read failure is recorded on the health feed
         read_error_at = _record_feed_read_error("code_graphs_feed", exc)
     code_graphs_running = bool(
         _code_graph_ingester is not None and getattr(_code_graph_ingester, "_running", False)
@@ -923,7 +923,7 @@ async def _local_traces_feed_state(
             conversations_count = await count_conversations(hot_store, limit=1000)
             spans_count = await _count_spans_substrate(hot_store, limit=1000)
             local_traces_count = conversations_count + spans_count
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: local-traces feed read failure is recorded on the health feed
         read_error_at = _record_feed_read_error("local_traces_feed", exc)
     # The retired poller's counters are read only for the LEGACY wire
     # fields below; its running/cycles/errors values are gone, because
@@ -1026,7 +1026,7 @@ async def _mcp_tool_call_feed_state(
             mcp_tool_call_entities_count = await SpanQuery(hot_store).count_by_task_class(
                 TASK_CLASS_MCP_TOOL_CALL
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: MCP tool-call feed read failure is recorded on the health feed
         read_error_at = _record_feed_read_error("mcp_tool_call_feed", exc)
     mcp_tool_call_state = HealthFeedState(
         entities_count=mcp_tool_call_entities_count,
@@ -1344,7 +1344,7 @@ async def _lifespan_start_code_graph_ingester(hot_store: Any) -> None:
             )
             await _code_graph_ingester.start()
             logger.info("CodeGraphIngester started (Wave 5) -> %s", session_buddy_endpoint)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: code-graph ingester start failure disables the poller
             logger.warning(
                 "CodeGraphIngester start failed (%s); akosha_search_code_patterns "
                 "will fall back to PyCharm HTTP path",
@@ -1418,7 +1418,7 @@ async def _lifespan_start_event_subscriber(hot_store: Any, is_lite_mode: bool) -
                 bodai_cfg=_app_cfg.bodai_tool_invocation_subscriber,
             )
             _event_subscriber_running = await start_event_subscriber(_event_subscriber)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: event subscriber wiring failure disables ingestion
         logger.warning("Event subscriber wiring failed (%s)", exc)
         _event_subscriber = None
         _event_subscriber_running = False
@@ -1480,7 +1480,7 @@ async def _lifespan_start_otel_trace_ingester(hot_store: Any, embedding_service:
                 otel_endpoint,
                 poll_seconds,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: OTel trace ingester start failure disables the poller
             logger.warning(
                 "OtelTraceIngester start failed (%s); query_local_traces "
                 "will fall back to the BodaiToolInvocationSubscriber path",
@@ -1535,7 +1535,7 @@ async def _lifespan_init_cold_exporter(
             type(cold_storage).__name__,
         )
         return cold_exporter
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: cold exporter init failure leaves the cold tier unwritten
         logger.warning(
             "ColdExporter init failed (%s); the cold tier will not be written "
             "until the next lifespan restart",
@@ -1590,7 +1590,7 @@ async def _lifespan_cold_export_loop(cold_exporter: Any) -> None:
                 _cold_export_errors,
             )
             break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: cold export loop iteration failure is counted and retried
             _cold_export_errors += 1
             _cold_export_last_run_at = time.time()
             logger.warning("cold export loop iteration failed (%s); will retry", exc)
@@ -1660,14 +1660,14 @@ async def _lifespan_stop_producers(analytics_service: Any | None) -> None:
     if _code_graph_ingester is not None:
         try:
             await _code_graph_ingester.stop()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: code-graph ingester stop failure during lifespan shutdown
             logger.warning("CodeGraphIngester stop failed: %s", exc)
         _code_graph_ingester = None
 
     if _otel_trace_ingester is not None:
         try:
             await _otel_trace_ingester.stop()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: OTel trace ingester stop failure during lifespan shutdown
             logger.warning("OtelTraceIngester stop failed: %s", exc)
         _otel_trace_ingester = None
 
@@ -1679,7 +1679,7 @@ async def _lifespan_stop_producers(analytics_service: Any | None) -> None:
             from akosha.ingestion.subscriber_wiring import stop_event_subscriber
 
             await stop_event_subscriber(_event_subscriber)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: event subscriber stop failure during lifespan shutdown
             logger.warning("Event subscriber stop failed: %s", exc)
         _event_subscriber = None
     _event_subscriber_running = False
@@ -1691,7 +1691,7 @@ async def _lifespan_stop_producers(analytics_service: Any | None) -> None:
     if analytics_service is not None:
         try:
             await analytics_service.aclose()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: analytics close failure during lifespan shutdown
             logger.warning("TimeSeriesAnalytics aclose failed: %s", exc)
 
 
@@ -2064,7 +2064,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
                                 entities = await kg_builder.extract_entities(row)
                                 edges = await kg_builder.extract_relationships(row, entities)
                                 await kg_builder.add_to_graph(entities, edges)
-                            except Exception as exc:
+                            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: per-row knowledge-graph extract failure is counted and logged
                                 _kg_refresh_errors += 1
                                 _kg_refresh_last_error_at = time.time()
                                 # WARNING, not DEBUG: this used to be swallowed
@@ -2095,7 +2095,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
                             _kg_refresh_errors,
                         )
                         break
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: knowledge-graph refresh loop iteration failure is retried
                         _kg_refresh_errors += 1
                         _kg_refresh_last_error_at = time.time()
                         logger.warning("kg_refresh loop iteration failed (%s); will retry", exc)
@@ -2228,7 +2228,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
                             _aging_errors,
                         )
                         break
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001, RUF100 - background_task: aging loop iteration failure is retried
                         _aging_errors += 1
                         _aging_last_run_at = time.time()
                         logger.warning("aging loop iteration failed (%s); will retry", exc)
@@ -2276,7 +2276,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
                         migrated,
                         errors,
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001, RUF100 - background_task: aging pre-warm failure is logged and startup continues
                     _aging_errors += 1
                     logger.warning("aging pre-warm failed (%s)", exc)
 
@@ -2617,7 +2617,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
                         try:
                             await ping()
                             checks["hot_store"] = {"ok": True}
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: hot-store ping failure is reported on the health check
                             checks["hot_store"] = {"ok": False, "error": str(exc)}
                     else:
                         checks["hot_store"] = {"ok": True}
@@ -2745,7 +2745,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
         # stopped receiver's counters.
         try:
             await receiver.stop()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001, RUF100 - background_task: OTLP receiver stop failure during lifespan shutdown
             logger.warning("OTLPReceiver stop failed: %s", exc)
         set_shared_otel_receiver(None)
         set_shared_analytics_service(None)

@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx2 as httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from akosha.mcp.skill_schema import SkillMetadata
 from akosha.mcp.tools.ecosystem_skills_cache import (
@@ -214,7 +214,7 @@ def _extract_skill_items(body: dict[str, Any]) -> list[SkillMetadata]:
             continue
         try:
             out.append(SkillMetadata.model_validate(entry))
-        except Exception as exc:  # Pydantic ValidationError or any other
+        except ValidationError as exc:
             logger.debug(
                 "skipping skill entry from federation: %s (%s)",
                 entry.get("id", "<unknown>"),
@@ -397,7 +397,7 @@ def _installed_to_metadata(path: Path) -> SkillMetadata | None:
             allowed_tools=[],
             timestamp=datetime.now(UTC).timestamp(),
         )
-    except Exception as exc:
+    except (ValidationError, UnicodeEncodeError) as exc:
         logger.debug("could not build installed stub for %s: %s", path, exc)
         return None
 

@@ -407,7 +407,7 @@ def register_search_tools(
                 # "store online but no data" — treat as informational.
                 if results:
                     mode = "real"
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - mcp_tool_handler: hot-store query failure falls back to empty search results
                 logger.warning("akosha_search_all_systems: hot_store query failed: %s", exc)
                 mode = "fallback"
 

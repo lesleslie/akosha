@@ -35,7 +35,7 @@ def _resolve_cold_settings(fallback_config: dict[str, Any]) -> dict[str, Any]:
 
     try:
         cold = get_config().cold
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - cli_top_level: standard mode startup falls back to legacy cold settings when layered config fails
         logger.warning("Could not load the cold-storage config (%s)", exc)
         cold = None
 
@@ -152,7 +152,7 @@ class StandardMode(BaseMode):
             )
             return None
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - cli_top_level: standard mode startup falls back to in-memory cache when Redis is unavailable
             logger.warning(
                 f"Standard mode: Redis unavailable ({e}), using in-memory cache. "
                 "Start Redis with: docker run -d -p 6379:6379 redis"
@@ -249,7 +249,7 @@ class StandardMode(BaseMode):
             )
             return None
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - cli_top_level: standard mode startup disables cold storage when initialization fails
             logger.warning(
                 f"Standard mode: Cold storage unavailable ({e}), continuing without cold storage. "
                 "Configure storage credentials or use local backend."

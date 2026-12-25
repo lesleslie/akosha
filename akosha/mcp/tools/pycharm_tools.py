@@ -206,7 +206,7 @@ class PyCharmMCPAdapter:
                 timeout=self._timeout,
             )
             return list(problems) if problems else []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: file-problems lookup failure returns an empty list to the tool
             logger.error(f"Get problems failed: {e}")
             return []
 
@@ -227,7 +227,7 @@ class PyCharmMCPAdapter:
                 timeout=self._timeout,
             )
             return list(usages) if usages else []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: find-usages lookup failure returns an empty list to the tool
             logger.error(f"Find usages failed: {e}")
             return []
 
@@ -1016,7 +1016,7 @@ def register_pycharm_tools(
                 },
             }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: health check returns an error payload when the adapter raises
             logger.error(f"Health check failed: {e}")
             return {
                 "status": "error",

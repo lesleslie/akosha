@@ -96,7 +96,7 @@ def _live_schema_embedding_dim(hot_store: object) -> int | None:
     """
     try:
         conn = getattr(hot_store, "conn", None)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001, RUF100 - mcp_tool_handler: embedding-width probe treats an unreadable connection as unavailable
         logger.debug("Unable to read hot store connection: %s", exc)
         conn = None
     if conn is not None:
@@ -116,7 +116,7 @@ def _live_schema_embedding_dim(hot_store: object) -> int | None:
                         width = _parse_schema_embedding_width(row[0])
                         if width is not None:
                             return width
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - mcp_tool_handler: embedding-width introspection failure falls back to stored width
                 logger.debug("Unable to introspect conversations.embedding: %s", exc)
     for attr in ("_embedding_dim", "_embedding_dimension"):
         value = getattr(hot_store, attr, None)
@@ -464,7 +464,7 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                             }
                         )
 
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: per-memory store failure is collected into the tool error list
                     failed_count += 1
                     errors.append(
                         {

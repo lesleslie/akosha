@@ -179,7 +179,7 @@ class FitnessAnalyzer:
         while self._running:
             try:
                 await self._analyze_and_persist()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: fitness analyzer loop cycle failure is logged and retried
                 logger.debug("FitnessAnalyzer cycle failed: %s", exc)
             await asyncio.sleep(self._poll_interval)
 

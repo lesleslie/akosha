@@ -46,7 +46,7 @@ def register_code_graph_analysis_tools(
                 "code_graphs": graphs,
             }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: tool returns an error payload when listing code graphs fails
             logger.error(f"Failed to list code graphs: {e}")
             return {
                 "status": "error",
@@ -75,7 +75,7 @@ def register_code_graph_analysis_tools(
                 **graph,
             }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: tool returns an error payload when reading a code graph fails
             logger.error(f"Failed to get code graph: {e}")
             return {
                 "status": "error",
@@ -169,7 +169,7 @@ def register_code_graph_analysis_tools(
                 "repositories": similar_repos[:limit],
             }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: tool returns an error payload when similarity search fails
             logger.error(f"Failed to find similar repositories: {e}")
             return {
                 "status": "error",
@@ -252,7 +252,7 @@ def register_code_graph_analysis_tools(
                 "repositories": repos_with_usage[:limit],
             }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: tool returns an error payload when cross-repo usage lookup fails
             logger.error(f"Failed to get cross-repo function usage: {e}")
             return {
                 "status": "error",
