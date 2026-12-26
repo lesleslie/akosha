@@ -41,6 +41,10 @@ class HotRecord(BaseModel):
     embedding: list[float]  # FLOAT[384]
     timestamp: datetime
     metadata: dict[str, Any]
+    #: Optional embedding-space pair; when supplied it must agree with the
+    #: store's active space and is stamped on the stored row by the store.
+    embedding_model: str | None = None
+    embedding_dim: int | None = None
 
 
 class WarmRecord(BaseModel):
@@ -52,6 +56,10 @@ class WarmRecord(BaseModel):
     summary: str  # Extractive summary (3 sentences)
     timestamp: datetime
     metadata: dict[str, Any]
+    #: Optional embedding-space pair; when supplied it must agree with the
+    #: store's active space and is stamped on the stored row by the store.
+    embedding_model: str | None = None
+    embedding_dim: int | None = None
 
 
 class ColdRecord(BaseModel):

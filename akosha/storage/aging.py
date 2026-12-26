@@ -186,6 +186,8 @@ class AgingService:
                     summary=summary,
                     timestamp=hot_record["timestamp"],
                     metadata=hot_record["metadata"],
+                    embedding_model=hot_record.get("embedding_model"),
+                    embedding_dim=hot_record.get("embedding_dim"),
                 )
                 await self.warm_store.insert(warm_record)
 
@@ -301,6 +303,8 @@ class AgingService:
                         summary=summaries[i],
                         timestamp=batch[i]["timestamp"],
                         metadata=batch[i]["metadata"],
+                        embedding_model=batch[i].get("embedding_model"),
+                        embedding_dim=batch[i].get("embedding_dim"),
                     )
                     for i in range(len(batch))
                 ]
@@ -372,7 +376,9 @@ class AgingService:
                     embedding,
                     timestamp,
                     metadata,
-                    content_hash
+                    content_hash,
+                    embedding_model,
+                    embedding_dim
                 FROM conversations
                 WHERE timestamp < ?
                   AND (
@@ -391,7 +397,9 @@ class AgingService:
                     embedding,
                     timestamp,
                     metadata,
-                    content_hash
+                    content_hash,
+                    embedding_model,
+                    embedding_dim
                 FROM conversations
                 WHERE timestamp < ?
                 ORDER BY timestamp ASC
@@ -400,25 +408,34 @@ class AgingService:
 
         result = self.hot_store.conn.execute(sql, params).fetchall()
 
-        return [
-            {
-                "system_id": row[0],
-                "conversation_id": row[1],
-                "content": row[2],
-                "embedding": row[3],
-                "timestamp": row[4],
-                # DuckDB returns a JSON column as TEXT, not as a mapping.
-                # ``WarmRecord.metadata`` is typed ``dict[str, Any]``, so
-                # the raw value raised a pydantic ValidationError inside
-                # ``_migrate_batch`` -- which swallowed it per batch. The
-                # migration reported ``errors=1`` in a log line and moved
-                # nothing, leaving the warm tier (and therefore the cold
-                # tier's only source) permanently empty.
-                "metadata": coerce_json_object(row[5]),
-                "content_hash": row[6],
-            }
-            for row in result
-        ]
+        records: list[dict[str, Any]] = []
+        for row in result:
+            # Older hot tables (and mocked rows in tests) may carry only the
+            # original seven columns; the space pair is then unknown and the
+            # warm store stamps its own active pair on the migrated row.
+            embedding_model = row[7] if len(row) > 7 else None
+            embedding_dim = row[8] if len(row) > 8 else None
+            records.append(
+                {
+                    "system_id": row[0],
+                    "conversation_id": row[1],
+                    "content": row[2],
+                    "embedding": row[3],
+                    "timestamp": row[4],
+                    # DuckDB returns a JSON column as TEXT, not as a mapping.
+                    # ``WarmRecord.metadata`` is typed ``dict[str, Any]``, so
+                    # the raw value raised a pydantic ValidationError inside
+                    # ``_migrate_batch`` -- which swallowed it per batch. The
+                    # migration reported ``errors=1`` in a log line and moved
+                    # nothing, leaving the warm tier (and therefore the cold
+                    # tier's only source) permanently empty.
+                    "metadata": coerce_json_object(row[5]),
+                    "content_hash": row[6],
+                    "embedding_model": embedding_model,
+                    "embedding_dim": embedding_dim,
+                }
+            )
+        return records
 
     async def _quantize_embedding(self, float_embedding: list[float]) -> list[int]:
         """Quantize float embedding to INT8 (legacy ``list[int]`` return).

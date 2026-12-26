@@ -92,6 +92,7 @@ def create_hot_store(
     backend: str = "duckdb-memory",  # noqa: ARG001  # parallel API with create_warm_store; hot tier is DuckDB-only and the value is not consumed here
     embedding_dim: int | None = None,
     database_path: str = ":memory:",
+    embedding_model: str | None = None,
 ) -> HotStore:
     """Create a hot store instance.
 
@@ -112,11 +113,18 @@ def create_hot_store(
             (e.g. from ``AkoshaApplication.start``).
         database_path: DuckDB database path. Defaults to ``":memory:"``
             so tests and local dev never accidentally write to disk.
+        embedding_model: Optional embedding model name recorded in each row's
+            ``embedding_model`` column. ``None`` resolves to the fleet model
+            contract.
 
     Returns:
         ``HotStore`` (DuckDB-backed).
     """
-    return HotStore(database_path=database_path, embedding_dim=embedding_dim)
+    return HotStore(
+        database_path=database_path,
+        embedding_dim=embedding_dim,
+        embedding_model=embedding_model,
+    )
 
 
 def _coerce_db_path(path: os.PathLike[str] | None) -> Path:
@@ -310,6 +318,7 @@ def create_warm_store(
     embedding_dimension: int | None = None,
     *,
     embedding_dim: int | None = None,
+    embedding_model: str | None = None,
 ) -> WarmStore | PgvectorWarmStore:
     """Create a warm store instance based on the resolved backend.
 
@@ -343,6 +352,9 @@ def create_warm_store(
             the DuckDB ``INT8[N]`` schema and the pgvector collection
             agree with the active embedding space.
         embedding_dim: Keyword alias for ``embedding_dimension``.
+        embedding_model: Optional embedding model name recorded in each row's
+            ``embedding_model`` metadata/column. ``None`` resolves to the
+            fleet model contract.
 
     Returns:
         ``PgvectorWarmStore`` when ``backend == "pgvector"`` and a pg_url
@@ -383,14 +395,17 @@ def create_warm_store(
             return WarmStore(
                 database_path=_coerce_db_path(database_path),
                 embedding_dimension=embedding_dimension,
+                embedding_model=embedding_model,
             )
         return PgvectorWarmStore(
             pg_url=pg_url,
             shard_count=shard_count,
             embedding_dimension=embedding_dimension,
+            embedding_model=embedding_model,
         )
 
     return WarmStore(
         database_path=_coerce_db_path(database_path),
         embedding_dimension=embedding_dimension,
+        embedding_model=embedding_model,
     )

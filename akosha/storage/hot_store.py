@@ -21,52 +21,20 @@ from oneiric.adapters.vector.duckdb_hot_store import DuckdbHotStore
 
 from akosha.json_utils import coerce_json_object
 from akosha.models import RESERVED_WATERMARK_CONVERSATION_ID
-from akosha.processing.embedding_dim import resolve_embedding_dim
+from akosha.processing.embedding_dim import resolve_embedding_dim, resolve_embedding_space
+from akosha.storage.hot_store_space import (
+    ensure_embedding_space_columns,
+    insert_hot_record,
+    search_similar_in_space,
+)
+from akosha.storage.hot_store_space import (
+    is_zero_vector as _is_zero_vector,
+)
+from akosha.storage.hot_store_space import (
+    strip_tz_suffix as _strip_tz_suffix,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _strip_tz_suffix(s: str) -> str:
-    """Strip ISO-8601 tz suffix off a timestamp string.
-
-    DuckDB currently accepts the ``+00:00`` suffix against a
-    ``TIMESTAMP`` column without complaint, but stripping it is defense
-    in depth -- a DuckDB/ICU upgrade could regress this path, and
-    query_traces is on the hot read-side of every Bodai component. The
-    space-separator ``YYYY-MM-DD HH:MM:SS`` form is unchanged.
-    """
-    if "T" not in s:
-        return s  # already space-separated, not ISO; leave as-is
-    # Trailing "Z" → drop it.
-    if s.endswith("Z"):
-        return s[:-1]
-    # Trailing "+HH:MM" or "-HH:MM" → drop it (only if it's a tz offset,
-    # not a date-parsed value; ISO dates don't carry these suffixes).
-    for sep in ("+", "-"):
-        idx = s.rfind(sep)
-        if idx > 10:  # past the date portion (YYYY-MM-DD)
-            tail = s[idx:]
-            if ":" in tail and len(tail) == 6:  # +HH:MM or -HH:MM form
-                return s[:idx]
-    return s
-
-
-def _is_zero_vector(v: list[float]) -> bool:
-    """True iff every component of ``v`` is numerically ~zero.
-
-    Used by :meth:`HotStore.search_similar` to detect callers that
-    probe with a zero embedding. A zero query produces NULL cosine
-    similarities against every row (``0 / 0 = NaN`` in DuckDB), and
-    ``NULL >= threshold`` filters them out — so without this guard the
-    substrate returns ``[]`` and silently breaks any caller that
-    probes that way.
-
-    Threshold ``1e-10`` matches the pre-Phase-5 akosha heuristic;
-    tight enough to reject actual zero vectors but loose enough to
-    not flag legitimate near-zero embeddings (which are extremely
-    rare in practice for normalized embeddings).
-    """
-    return all(abs(x) < 1e-10 for x in v)
 
 
 class HotStore(DuckdbHotStore):
@@ -90,21 +58,47 @@ class HotStore(DuckdbHotStore):
         self,
         database_path: str | Path = ":memory:",
         embedding_dim: int | None = None,
+        *,
+        embedding_model: str | None = None,
     ) -> None:
         # Resolve AkoSHA's smarter embedding dim before delegating so
         # the schema dim matches the active backend.
         if embedding_dim is None:
             # Pass the live embedding service so ``resolve_embedding_dim``
             # returns the post-init dim. Without it the resolver falls back
-            # to DEFAULT_DIMENSION = 384 and the schema is locked to the
+            # to DEFAULT_DIMENSION = 1024 and the schema is locked to the
             # wrong size, breaking OtelTraceIngester.insert.
             from akosha.processing.embeddings import get_embedding_service
 
             embedding_dim = resolve_embedding_dim(get_embedding_service())
+        self._embedding_space = resolve_embedding_space(
+            embedding_dim=embedding_dim,
+            embedding_model=embedding_model,
+        )
         super().__init__(
             database_path=database_path,
             embedding_dim=embedding_dim,
         )
+
+    @property
+    def embedding_space(self) -> Any:
+        """The ``(embedding_model, embedding_dim)`` pair this store writes."""
+        return self._embedding_space
+
+    async def insert(self, record: Any) -> None:
+        """Insert a conversation record stamped with the active embedding space."""
+        await insert_hot_record(self, record)
+
+    def _search_similar_sync(
+        self,
+        conn: Any,
+        query_embedding: list[float],
+        system_id: str | None,
+        limit: int,
+        threshold: float,
+    ) -> list[dict[str, Any]]:
+        """Vector search scoped to the active embedding-space pair."""
+        return search_similar_in_space(self, conn, query_embedding, system_id, limit, threshold)
 
     async def search_similar(
         self,
@@ -235,6 +229,8 @@ class HotStore(DuckdbHotStore):
             await super().initialize()
         finally:
             substrate_logger.removeFilter(hnsw_filter)
+        async with self._lock:
+            await self._run_off_loop(lambda conn: ensure_embedding_space_columns(self, conn))
         if self.conn is not None:
             with contextlib.suppress(Exception):
                 self.conn.execute("DROP INDEX IF EXISTS embedding_hnsw_index")

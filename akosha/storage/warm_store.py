@@ -12,7 +12,13 @@ from uuid import uuid7
 import duckdb
 from oneiric.core.ids import is_uuid7
 
-from akosha.processing.embedding_dim import resolve_embedding_dim
+from akosha.processing.embedding_dim import (
+    EmbeddingSpace,
+    resolve_embedding_dim,
+    resolve_embedding_space,
+    validate_record_embedding_space,
+    validate_stored_embedding_space,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -57,6 +63,7 @@ class WarmStore:
         embedding_dimension: int | None = None,
         *,
         embedding_dim: int | None = None,
+        embedding_model: str | None = None,
     ) -> None:
         """Initialize warm store.
 
@@ -68,6 +75,9 @@ class WarmStore:
                 (the fleet width contract, 1024), mirroring
                 :class:`~akosha.storage.pgvector_warm_store.PgvectorWarmStore`.
             embedding_dim: Keyword alias for ``embedding_dimension``.
+            embedding_model: Embedding model name recorded in each row's
+                ``embedding_model`` column. ``None`` resolves to the fleet
+                embedding model contract.
         """
         if embedding_dim is not None:
             if embedding_dimension is not None and embedding_dimension != embedding_dim:
@@ -89,6 +99,10 @@ class WarmStore:
 
         self.db_path = database_path
         self._embedding_dimension: int = embedding_dimension
+        self._embedding_space: EmbeddingSpace = resolve_embedding_space(
+            embedding_dim=embedding_dimension,
+            embedding_model=embedding_model,
+        )
         self.conn: duckdb.DuckDBPyConnection | None = None
         self._lock = asyncio.Lock()
 
@@ -96,6 +110,16 @@ class WarmStore:
     def embedding_dimension(self) -> int:
         """Width of the warm ``embedding`` column."""
         return self._embedding_dimension
+
+    @property
+    def embedding_model(self) -> str:
+        """Model name recorded on every warm row this store writes."""
+        return self._embedding_space.model
+
+    @property
+    def embedding_space(self) -> EmbeddingSpace:
+        """The ``(embedding_model, embedding_dim)`` pair this store writes."""
+        return self._embedding_space
 
     def _validate_embedding_width(self, record: WarmRecord) -> None:
         """Fail loudly when a record does not fit the schema width."""
@@ -105,6 +129,7 @@ class WarmStore:
                 f"WarmStore: embedding dim mismatch "
                 f"(expected {self._embedding_dimension}, got {actual_dim})"
             )
+        validate_record_embedding_space(record, self._embedding_space)
 
     @staticmethod
     def _conversations_ddl(embedding_width: int, *, if_not_exists: bool = True) -> str:
@@ -127,6 +152,8 @@ class WarmStore:
                 summary TEXT,
                 timestamp TIMESTAMP,
                 metadata JSON,
+                embedding_model TEXT,
+                embedding_dim INTEGER,
                 uploaded_at TIMESTAMP DEFAULT NOW()
             )
         """
@@ -151,6 +178,27 @@ class WarmStore:
             return None
         match = _EMBEDDING_WIDTH_PATTERN.search(column_type)
         return int(match.group(1)) if match else None
+
+    def _ensure_embedding_space_columns(self) -> None:
+        """Idempotently add the embedding-space columns to an older table.
+
+        Existing rows were written before the space contract existed. The
+        schema width is truthful for them, so ``embedding_dim`` is backfilled
+        from the live column type; the model is left NULL (unknown) rather
+        than guessed, and vector searches filter on the active pair so legacy
+        rows are excluded until re-embedded.
+        """
+        assert self.conn is not None
+        self.conn.execute("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS embedding_model TEXT")
+        self.conn.execute(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS embedding_dim INTEGER"
+        )
+        width = self._embedding_width_from_type(self._embedding_column_type())
+        if width is not None:
+            self.conn.execute(
+                "UPDATE conversations SET embedding_dim = ? WHERE embedding_dim IS NULL",
+                [width],
+            )
 
     def _ensure_embedding_width(self) -> str:
         """Reconcile an existing table's embedding width with the config.
@@ -230,6 +278,11 @@ class WarmStore:
                 ADD COLUMN IF NOT EXISTS uuid7_id TEXT
             """)
 
+            # Idempotent column add for the embedding-space pair. Existing
+            # warm.dbs predate it; legacy rows keep a NULL model (unknown)
+            # and get their schema width recorded.
+            self._ensure_embedding_space_columns()
+
             self.conn.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_uuid7_id
                 ON conversations (uuid7_id)
@@ -263,7 +316,10 @@ class WarmStore:
             self.conn.execute(
                 """
                 INSERT INTO conversations
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (system_id, conversation_id, uuid7_id, embedding,
+                     summary, timestamp, metadata, uploaded_at,
+                     embedding_model, embedding_dim)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 [
                     record.system_id,
@@ -274,6 +330,8 @@ class WarmStore:
                     record.timestamp,
                     record.metadata,
                     datetime.now(UTC),
+                    self._embedding_space.model,
+                    self._embedding_space.dim,
                 ],
             )
 
@@ -303,6 +361,8 @@ class WarmStore:
                     record.timestamp,
                     record.metadata,
                     datetime.now(UTC),
+                    self._embedding_space.model,
+                    self._embedding_space.dim,
                 )
                 for record in records
             ]
@@ -310,7 +370,10 @@ class WarmStore:
             self.conn.executemany(
                 """
                 INSERT INTO conversations
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (system_id, conversation_id, uuid7_id, embedding,
+                     summary, timestamp, metadata, uploaded_at,
+                     embedding_model, embedding_dim)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 data,
             )
@@ -369,7 +432,8 @@ class WarmStore:
             row = self.conn.execute(
                 """
                 SELECT system_id, conversation_id, uuid7_id, summary,
-                       timestamp, metadata, uploaded_at
+                       timestamp, metadata, uploaded_at,
+                       embedding_model, embedding_dim
                 FROM conversations WHERE conversation_id = ?
                 """,
                 [conversation_id],
@@ -384,8 +448,17 @@ class WarmStore:
                 "timestamp",
                 "metadata",
                 "uploaded_at",
+                "embedding_model",
+                "embedding_dim",
             )
-            return dict(zip(keys, row, strict=True))
+            result = dict(zip(keys, row, strict=True))
+            validate_stored_embedding_space(
+                self._embedding_space,
+                stored_model=result.get("embedding_model"),
+                stored_dim=result.get("embedding_dim"),
+                context=f"warm store conversation {conversation_id!r}",
+            )
+            return result
 
     async def close(self) -> None:
         """Close database connection."""

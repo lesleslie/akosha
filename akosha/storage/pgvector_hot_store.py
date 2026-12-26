@@ -20,7 +20,13 @@ from typing import TYPE_CHECKING, Any
 from oneiric.adapters.vector.pgvector import PgvectorAdapter, PgvectorSettings
 from oneiric.adapters.vector.vector_types import VectorDocument
 
-from akosha.processing.embedding_dim import resolve_embedding_dim
+from akosha.processing.embedding_dim import (
+    EmbeddingSpace,
+    resolve_embedding_dim,
+    resolve_embedding_space,
+    validate_record_embedding_space,
+    validate_stored_embedding_space,
+)
 
 if TYPE_CHECKING:
     from akosha.models import HotRecord
@@ -50,6 +56,7 @@ class PgvectorHotStore:
         pg_url: str,
         *,
         embedding_dimension: int | None = _EMBEDDING_DIMENSION,
+        embedding_model: str | None = None,
     ) -> None:
         """Initialize PgvectorHotStore.
 
@@ -60,6 +67,9 @@ class PgvectorHotStore:
                 :func:`akosha.processing.embedding_dim.resolve_embedding_dim`
                 so the pgvector collection dim matches the active
                 backend; pass an explicit ``int`` to pin it.
+            embedding_model: Embedding model name recorded in each document's
+                metadata. ``None`` resolves to the fleet embedding model
+                contract.
         """
         self._pg_url = pg_url
         if embedding_dimension is None:
@@ -70,8 +80,27 @@ class PgvectorHotStore:
             self._embedding_dimension = _DEFAULT_LEGACY_DIMENSION
         else:
             self._embedding_dimension = embedding_dimension
+        self._embedding_space: EmbeddingSpace = resolve_embedding_space(
+            embedding_dim=self._embedding_dimension,
+            embedding_model=embedding_model,
+        )
         self._adapter: PgvectorAdapter | None = None
         self._lock = asyncio.Lock()
+
+    @property
+    def embedding_dimension(self) -> int:
+        """Width of the pgvector collection and of the recorded pair."""
+        return self._embedding_dimension
+
+    @property
+    def embedding_model(self) -> str:
+        """Model name recorded on every document this store writes."""
+        return self._embedding_space.model
+
+    @property
+    def embedding_space(self) -> EmbeddingSpace:
+        """The ``(embedding_model, embedding_dim)`` pair this store writes."""
+        return self._embedding_space
 
     async def initialize(self) -> None:
         """Initialize pgvector adapter and ensure collection exists."""
@@ -118,6 +147,8 @@ class PgvectorHotStore:
             )
 
         # Map HotRecord → VectorDocument
+        validate_record_embedding_space(record, self._embedding_space)
+        space = self._embedding_space
         doc = VectorDocument(
             id=record.conversation_id,
             metadata={
@@ -127,11 +158,42 @@ class PgvectorHotStore:
                 if hasattr(record.timestamp, "isoformat")
                 else str(record.timestamp),
             }
-            | dict(record.metadata.items()),
+            | dict(record.metadata.items())
+            | {"embedding_model": space.model, "embedding_dim": space.dim},
             vector=record.embedding,
         )
 
         await self._adapter.insert(_COLLECTION_NAME, [doc])
+
+    async def migrate_embedding_space_metadata(self) -> int:
+        """Idempotently record ``embedding_dim`` on legacy pgvector rows.
+
+        Rows written before the embedding-space contract carry no
+        ``embedding_dim`` in their metadata. The collection width is
+        schema-enforced, so the width is recorded truthfully; the model is
+        left absent (unknown) rather than guessed, so a space-filtered
+        search excludes legacy rows until they are re-embedded. Re-running
+        updates zero rows. Returns the number of rows backfilled.
+        """
+        if self._adapter is None:
+            raise RuntimeError("PgvectorHotStore not initialized. Call initialize() first.")
+        table = self._adapter._qualified_collection(_COLLECTION_NAME)
+        async with self._adapter._connection() as conn:
+            tag = await conn.execute(
+                f"""
+                UPDATE {table}
+                SET metadata = COALESCE(metadata, '{{}}'::jsonb)
+                    || jsonb_build_object('embedding_dim', $1::int)
+                WHERE NOT (COALESCE(metadata, '{{}}'::jsonb) ? 'embedding_dim')
+                """,
+                self._embedding_dimension,
+            )
+        if not isinstance(tag, str):
+            return 0
+        parts = tag.split()
+        if len(parts) == 2 and parts[0].upper() == "UPDATE" and parts[1].isdigit():
+            return int(parts[1])
+        return 0
 
     async def search_similar(
         self,
@@ -155,10 +217,16 @@ class PgvectorHotStore:
         if self._adapter is None:
             raise RuntimeError("PgvectorHotStore not initialized. Call initialize() first.")
 
-        # Build filter expression for system_id if provided
-        filter_expr: dict[str, Any] | None = None
+        # Build the filter expression: system_id when provided, plus the
+        # active embedding-space pair so rows from another model/width are
+        # never mixed into the result set.
+        space = self._embedding_space
+        filter_expr: dict[str, Any] = {
+            "embedding_model": space.model,
+            "embedding_dim": space.dim,
+        }
         if system_id:
-            filter_expr = {"system_id": system_id}
+            filter_expr["system_id"] = system_id
 
         results = await self._adapter.search(
             collection=_COLLECTION_NAME,
@@ -176,6 +244,14 @@ class PgvectorHotStore:
             max_distance = 1.0 - threshold
             results = [r for r in results if r.score <= max_distance]
 
+        for r in results:
+            validate_stored_embedding_space(
+                space,
+                stored_model=r.metadata.get("embedding_model"),
+                stored_dim=r.metadata.get("embedding_dim"),
+                context=f"pgvector hot record {r.id!r}",
+            )
+
         return [
             {
                 "conversation_id": r.id,
@@ -183,10 +259,19 @@ class PgvectorHotStore:
                 "system_id": r.metadata.get("system_id"),
                 "content": r.metadata.get("content"),
                 "timestamp": r.metadata.get("timestamp"),
+                "embedding_model": r.metadata.get("embedding_model"),
+                "embedding_dim": r.metadata.get("embedding_dim"),
                 "metadata": {
                     k: v
                     for k, v in r.metadata.items()
-                    if k not in ("system_id", "content", "timestamp")
+                    if k
+                    not in (
+                        "system_id",
+                        "content",
+                        "timestamp",
+                        "embedding_model",
+                        "embedding_dim",
+                    )
                 },
             }
             for r in results
@@ -209,15 +294,30 @@ class PgvectorHotStore:
             return None
 
         doc = docs[0]
+        validate_stored_embedding_space(
+            self._embedding_space,
+            stored_model=doc.metadata.get("embedding_model"),
+            stored_dim=doc.metadata.get("embedding_dim"),
+            context=f"pgvector hot record {doc.id!r}",
+        )
         return {
             "conversation_id": doc.id,
             "system_id": doc.metadata.get("system_id"),
             "content": doc.metadata.get("content"),
             "timestamp": doc.metadata.get("timestamp"),
+            "embedding_model": doc.metadata.get("embedding_model"),
+            "embedding_dim": doc.metadata.get("embedding_dim"),
             "metadata": {
                 k: v
                 for k, v in doc.metadata.items()
-                if k not in ("system_id", "content", "timestamp")
+                if k
+                not in (
+                    "system_id",
+                    "content",
+                    "timestamp",
+                    "embedding_model",
+                    "embedding_dim",
+                )
             },
         }
 

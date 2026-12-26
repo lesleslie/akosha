@@ -715,8 +715,12 @@ class TestSearchSimilar:
         # Only shard 1 was queried.
         assert adapter.search.await_count == 1
         assert adapter.search.await_args.kwargs["collection"] == "akosha_warm_shard_001"
-        # system_id filter was applied.
-        assert adapter.search.await_args.kwargs["filter_expr"] == {"system_id": "alpha"}
+        # system_id filter was applied alongside the active embedding space.
+        assert adapter.search.await_args.kwargs["filter_expr"] == {
+            "embedding_model": _embed_mod.FLEET_EMBEDDING_MODEL,
+            "embedding_dim": DIM,
+            "system_id": "alpha",
+        }
         # Result round-trip.
         assert len(results) == 1
         assert results[0]["conversation_id"] == "c1"
@@ -745,9 +749,12 @@ class TestSearchSimilar:
 
         # All 4 shards queried in parallel.
         assert adapter.search.await_count == 4
-        # No system_id filter on a global search.
+        # A global search still scopes results to the active embedding space.
         for call in adapter.search.await_args_list:
-            assert call.kwargs["filter_expr"] is None
+            assert call.kwargs["filter_expr"] == {
+                "embedding_model": _embed_mod.FLEET_EMBEDDING_MODEL,
+                "embedding_dim": DIM,
+            }
 
     @pytest.mark.asyncio
     async def test_search_merges_results_and_truncates_to_limit(

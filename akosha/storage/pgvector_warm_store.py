@@ -36,7 +36,13 @@ from typing import TYPE_CHECKING, Any
 from oneiric.adapters.vector.pgvector import PgvectorAdapter, PgvectorSettings
 from oneiric.adapters.vector.vector_types import VectorDocument
 
-from akosha.processing.embedding_dim import resolve_embedding_dim
+from akosha.processing.embedding_dim import (
+    EmbeddingSpace,
+    resolve_embedding_dim,
+    resolve_embedding_space,
+    validate_record_embedding_space,
+    validate_stored_embedding_space,
+)
 
 # NOTE: ``ShardRouter`` is imported lazily inside ``__init__`` to avoid the
 # circular import chain ``akosha.config → akosha.storage.__init__ →
@@ -79,6 +85,16 @@ def _collection_name(shard_id: int) -> str:
     return f"{_COLLECTION_PREFIX}{shard_id:03d}"
 
 
+def _updated_row_count(tag: object) -> int:
+    """Parse an asyncpg command tag (``UPDATE N``) into an integer count."""
+    if not isinstance(tag, str):
+        return 0
+    parts = tag.split()
+    if len(parts) == 2 and parts[0].upper() == "UPDATE" and parts[1].isdigit():
+        return int(parts[1])
+    return 0
+
+
 class PgvectorWarmStore:
     """Pgvector-backed warm store — mirrors WarmStore interface using Oneiric's PgvectorAdapter.
 
@@ -95,6 +111,7 @@ class PgvectorWarmStore:
         *,
         shard_count: int | None = None,
         embedding_dimension: int | None = _EMBEDDING_DIMENSION,
+        embedding_model: str | None = None,
         shard_router: ShardRouter | None = None,
     ) -> None:
         """Initialize PgvectorWarmStore.
@@ -109,6 +126,9 @@ class PgvectorWarmStore:
                 :func:`akosha.processing.embedding_dim.resolve_embedding_dim`
                 so the pgvector collection dim matches the active
                 backend; pass an explicit ``int`` to pin it.
+            embedding_model: Embedding model name recorded in each document's
+                metadata. ``None`` resolves to the fleet embedding model
+                contract.
             shard_router: Pre-built ShardRouter instance. When ``None`` a
                 router is constructed from ``shard_count``.
         """
@@ -119,10 +139,29 @@ class PgvectorWarmStore:
             self._embedding_dimension = _DEFAULT_LEGACY_DIMENSION
         else:
             self._embedding_dimension = embedding_dimension
+        self._embedding_space: EmbeddingSpace = resolve_embedding_space(
+            embedding_dim=self._embedding_dimension,
+            embedding_model=embedding_model,
+        )
         self._shard_router = shard_router or self._build_default_router(shard_count)
         self._adapters: dict[int, PgvectorAdapter] = {}
         self._init_lock = asyncio.Lock()
         self._initialized = False
+
+    @property
+    def embedding_dimension(self) -> int:
+        """Width of the pgvector collection and of the recorded pair."""
+        return self._embedding_dimension
+
+    @property
+    def embedding_model(self) -> str:
+        """Model name recorded on every document this store writes."""
+        return self._embedding_space.model
+
+    @property
+    def embedding_space(self) -> EmbeddingSpace:
+        """The ``(embedding_model, embedding_dim)`` pair this store writes."""
+        return self._embedding_space
 
     @staticmethod
     def _build_default_router(num_shards: int | None) -> ShardRouter:
@@ -232,11 +271,13 @@ class PgvectorWarmStore:
 
         shard_id = self._shard_router.get_shard(record.system_id)
         adapter = self._adapters[shard_id]
+        validate_record_embedding_space(record, self._embedding_space)
 
         # INT8 quantized values are stored as metadata.quantized=true and
         # converted to float[] on insert. The lossy round-trip is by design
         # (matches the existing DuckDB warm-store INT8 storage contract).
         embedding_floats = [v / 127.0 for v in record.embedding]
+        space = self._embedding_space
 
         doc = VectorDocument(
             id=record.conversation_id,
@@ -248,10 +289,39 @@ class PgvectorWarmStore:
                 else str(record.timestamp),
                 "quantized": True,
             }
-            | dict(record.metadata.items()),
+            | dict(record.metadata.items())
+            | {"embedding_model": space.model, "embedding_dim": space.dim},
             vector=embedding_floats,
         )
         await adapter.insert(_collection_name(shard_id), [doc])
+
+    async def migrate_embedding_space_metadata(self) -> int:
+        """Idempotently record ``embedding_dim`` on legacy pgvector rows.
+
+        Rows written before the embedding-space contract carry no
+        ``embedding_dim`` in their metadata. The collection width is
+        schema-enforced, so the width is recorded truthfully; the model is
+        left absent (unknown) rather than guessed, so a space-filtered
+        search excludes legacy rows until they are re-embedded. Re-running
+        updates zero rows. Returns the number of rows backfilled.
+        """
+        if not self._initialized:
+            raise RuntimeError("PgvectorWarmStore not initialized. Call initialize() first.")
+        updated = 0
+        for shard_id, adapter in self._adapters.items():
+            table = adapter._qualified_collection(_collection_name(shard_id))
+            async with adapter._connection() as conn:
+                tag = await conn.execute(
+                    f"""
+                    UPDATE {table}
+                    SET metadata = COALESCE(metadata, '{{}}'::jsonb)
+                        || jsonb_build_object('embedding_dim', $1::int)
+                    WHERE NOT (COALESCE(metadata, '{{}}'::jsonb) ? 'embedding_dim')
+                    """,
+                    self._embedding_dimension,
+                )
+                updated += _updated_row_count(tag)
+        return updated
 
     async def search_similar(
         self,
@@ -280,7 +350,13 @@ class PgvectorWarmStore:
             raise RuntimeError("PgvectorWarmStore not initialized. Call initialize() first.")
 
         target_shards = self._shard_router.get_target_shards(system_id)
-        filter_expr = {"system_id": system_id} if system_id else None
+        space = self._embedding_space
+        filter_expr: dict[str, Any] = {
+            "embedding_model": space.model,
+            "embedding_dim": space.dim,
+        }
+        if system_id:
+            filter_expr["system_id"] = system_id
 
         async def _search_one(shard_id: int) -> list[Any]:
             adapter = self._adapters[shard_id]
@@ -294,6 +370,14 @@ class PgvectorWarmStore:
 
         shard_results = await asyncio.gather(*(_search_one(s) for s in target_shards))
         flat = list(chain.from_iterable(shard_results))
+
+        for r in flat:
+            validate_stored_embedding_space(
+                space,
+                stored_model=r.metadata.get("embedding_model"),
+                stored_dim=r.metadata.get("embedding_dim"),
+                context=f"pgvector warm record {r.id!r}",
+            )
 
         if threshold is not None:
             max_distance = 1.0 - threshold
@@ -309,10 +393,20 @@ class PgvectorWarmStore:
                 "system_id": r.metadata.get("system_id"),
                 "summary": r.metadata.get("summary"),
                 "timestamp": r.metadata.get("timestamp"),
+                "embedding_model": r.metadata.get("embedding_model"),
+                "embedding_dim": r.metadata.get("embedding_dim"),
                 "metadata": {
                     k: v
                     for k, v in r.metadata.items()
-                    if k not in ("system_id", "summary", "timestamp", "quantized")
+                    if k
+                    not in (
+                        "system_id",
+                        "summary",
+                        "timestamp",
+                        "quantized",
+                        "embedding_model",
+                        "embedding_dim",
+                    )
                 },
             }
             for r in top
@@ -357,11 +451,19 @@ class PgvectorWarmStore:
                 docs = await coro
                 if docs:
                     doc = docs[0]
+                    validate_stored_embedding_space(
+                        self._embedding_space,
+                        stored_model=doc.metadata.get("embedding_model"),
+                        stored_dim=doc.metadata.get("embedding_dim"),
+                        context=f"pgvector warm record {doc.id!r}",
+                    )
                     return {
                         "conversation_id": doc.id,
                         "system_id": doc.metadata.get("system_id"),
                         "summary": doc.metadata.get("summary"),
                         "timestamp": doc.metadata.get("timestamp"),
+                        "embedding_model": doc.metadata.get("embedding_model"),
+                        "embedding_dim": doc.metadata.get("embedding_dim"),
                         "metadata": {
                             k: v
                             for k, v in doc.metadata.items()
@@ -371,6 +473,8 @@ class PgvectorWarmStore:
                                 "summary",
                                 "timestamp",
                                 "quantized",
+                                "embedding_model",
+                                "embedding_dim",
                             )
                         },
                     }
