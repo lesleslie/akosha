@@ -20,7 +20,7 @@ topic: convergence-control-plane
 
 1. `pytest --cov-fail-under=90.0` passes (up from 84.79% — past the 90% ratchet milestone in `.coverage-ratchet.json`).
 2. The 5 currently-failing `tests/unit/test_version_sync.py::*` tests pass.
-3. No production module is left with the audit-flagged bug signatures (grep for `TODO: Implement` returns 0 in `akosha/storage/`, `akosha/processing/`, `akosha/mcp/server.py`, `akosha/shell/adapter.py`).
+3. No production module is left with the audit-flagged bug signatures (grep for `TODO: Implement` returns 0 in `akosha/storage/`, `akosha/processing/`, `akosha/mcp/server.py`, `akosha/shell/component.py`).
 4. Live Akosha MCP returns non-empty results from `query_knowledge_graph`, `query_local_traces`, and `search_code_patterns`.
 5. `python -m akosha` and `python -m akosha.mcp` invoke without import errors and have ≥80% test coverage.
 
@@ -54,7 +54,7 @@ The audit was performed 2026-09-05 with two general-purpose subagents (one for s
 |---|---|---|---|
 | CRITICAL | C1 | `akosha/storage/cold_store.py:183-205` | `_upload_to_storage` is a no-op that logs `"Would upload ..."` and deletes the temp file — silent data loss. |
 | CRITICAL | C2 | `akosha/mcp/server.py:419-432` | `/health` and `/healthz` return hardcoded `{"status": "ok"}` regardless of dependency state. |
-| CRITICAL | C3 | `akosha/shell/adapter.py:115-261` | All five IPython shell commands return fake-success dicts with `count: 0` and "implement X" messages. |
+| CRITICAL | C3 | `akosha/shell/component.py:115-261` | All five IPython shell commands return fake-success dicts with `count: 0` and "implement X" messages. |
 | HIGH | H1 | `akosha/mcp/tools/code_graph_tools.py:274-308` | `_compute_graph_similarity` swallows all exceptions and returns `0.0`. |
 | HIGH | H2 | `akosha/processing/deduplication.py:62-84` | `DeduplicationService.compute_fingerprint` uses SHA-256 placeholder; `find_similar` always returns `[]`. |
 | HIGH | H3 | `akosha/storage/aging.py:291-309` | `_quantize_embedding` produces wrong INT8 values — no clipping, no scale. |
@@ -108,7 +108,7 @@ Of the last 100 commits, ~50% are "feature was incomplete when merged" fixes —
 
 1.2. **/health real probe (C2).** Replace `akosha/mcp/server.py:419-432` `/health` and `/healthz` handlers with calls into `mcp_common.health.register_health_tools`-style probes: check `HotStore` connection, `WebSocket` subscriber state, and the remaining data-feed states. Return 200 + `{"status": "ok", "checks": {...}}` only when all probes pass; return 503 + structured error otherwise. Use the existing `AkoshaApplication._check_dependency_health` (introduce it; pull from `cli.py:_health_probe`).
 
-1.3. **IPython shell stub surface (C3).** In `akosha/shell/adapter.py:115-261`, replace the five `TODO: Implement actual X logic` blocks. For each command, return `{"status": "stub", "command": "X", "message": "Not yet implemented; tracked in feature-tracking/..."}` until Wave 5 wires them. Operator sees "stub" status instead of fake "success".
+1.3. **IPython shell stub surface (C3).** In `akosha/shell/component.py:115-261`, replace the five `TODO: Implement actual X logic` blocks. For each command, return `{"status": "stub", "command": "X", "message": "Not yet implemented; tracked in feature-tracking/..."}` until Wave 5 wires them. Operator sees "stub" status instead of fake "success".
 
 1.4. **Version-sync test fix.** Run `pytest -x tests/unit/test_version_sync.py` to capture the exact asserted version. Update either the test constant or `akosha/__init__.py:__version__` (whichever is stale). Add a regression test that asserts `pyproject.toml` `[project] version` matches `akosha/__init__.py:__version__` so version drift fails the gate going forward.
 
@@ -261,7 +261,7 @@ Focus domains (sorted by risk):
 
 - `akosha/storage/cold_store.py` — replace `_upload_to_storage`, add `storage_backend`, `initialize()`, `close()`.
 - `akosha/mcp/server.py` — replace `/health` and `/healthz` handlers, add `_check_dependency_health`.
-- `akosha/shell/adapter.py` — replace five stub commands with stub-status responses.
+- `akosha/shell/component.py` — replace five stub commands with stub-status responses.
 - `akosha/api/middleware.py` — confirm `aiohttp` import is intentional; update to use the pinned version.
 - `akosha/cli.py` — narrow `except` to `PackageNotFoundError`; have `_health_probe` exported for `/health` reuse.
 - `akosha/ingestion/orchestrator.py` — replace `last_heartbeat` self-attestation with `DependencyConfig` ping.
@@ -303,7 +303,7 @@ Focus domains (sorted by risk):
 | `mcp__akosha__akosha_get_graph_statistics` after 60s warmup | ≥100 entities | Wave 5 commit + 60-second wait |
 | `mcp__akosha__query_local_traces` after first tool call | ≥1 trace | Wave 5 commit |
 | `mcp__akosha__akosha_search_code_patterns(pattern="TODO")` | ≥1 match | Wave 5 commit |
-| `grep -rn "TODO: Implement" akosha/storage/ akosha/processing/ akosha/mcp/server.py akosha/shell/adapter.py` | 0 lines | Wave 1 + Wave 2 commits |
+| `grep -rn "TODO: Implement" akosha/storage/ akosha/processing/ akosha/mcp/server.py akosha/shell/component.py` | 0 lines | Wave 1 + Wave 2 commits |
 | `pytest --collect-only -q \| grep "::" \| wc -l` | ≥1,387 tests | Wave 4 commit |
 
 ## 8. Risks

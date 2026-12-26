@@ -33,7 +33,7 @@ the MCP backend wiring discipline in Akosha itself:
    inject the probe. `/healthz` stays process-liveness only (K8s
    convention: liveness should not depend on dependency state).
 
-3. **C3 — IPython shell stub surface** (`akosha/shell/adapter.py`):
+3. **C3 — IPython shell stub surface** (`akosha/shell/component.py`):
    five commands (`_aggregate`, `_search`, `_detect`, `_graph`,
    `_trends`) used to return `{"status": "success", ...}` with TODO
    comments — operators couldn't distinguish "no results" from
@@ -96,7 +96,7 @@ Four new test files + two updates to existing files. Net delta:
 | `tests/unit/test_cold_store_security.py` (existing) | unchanged | fixture switched to local backend so security tests run without AWS creds. |
 | `tests/unit/test_mcp_health_endpoint.py` (new) | 11 cases | 200 / 503 / no-probe / raising-probe / empty-probe / parametrized unhealthy shapes / `/healthz` independence / `/metrics` unchanged / probe override semantics. |
 | `tests/unit/test_mcp_server_lifespan.py` (existing) | +1 case | pre-lifespan `/health` must be 503 (the audit C2 failure mode); post-lifespan `/health` must be 200 once the default probe is registered. |
-| `tests/unit/test_shell_adapter_stubs.py` (new) | 21 cases | per-command parametrized over all 5 stubs × 4 assertions + 1 shape-consistency case. |
+| `tests/unit/test_shell_component_stubs.py` (new) | 21 cases | per-command parametrized over all 5 stubs × 4 assertions + 1 shape-consistency case. |
 | `tests/unit/test_dependencies.py` (new) | 5 cases | declared + version-floor + bidirectional + importable + well-formed dep strings. |
 | `tests/unit/test_version_sync.py` (existing) | unchanged | was failing 5/6; now passes 6/6. |
 

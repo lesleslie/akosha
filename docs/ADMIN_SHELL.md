@@ -7,7 +7,7 @@ ______________________________________________________________________
 > **⚠️ STUB NOTICE (2026-09-09)** — The "Intelligence Commands" section below
 > (`aggregate`, `search`, `detect`, `graph`, `trends`) describes aspirational
 > behavior. As of this audit, all five commands return `{"status": "stub", ...}`
-> envelopes from `akosha/shell/adapter.py:115, 146, 177, 208, 241`. They do not
+> envelopes from `akosha/shell/component.py:115, 146, 177, 208, 241`. They do not
 > return real results. The doc is retained because the shell interface is
 > real — only the intelligence-command implementations are pending. See
 > `docs/feature-tracking/` for the in-progress adapter.
@@ -248,7 +248,7 @@ The admin shell extends the Oneiric `AdminShell` base class:
 ```
 AdminShell (oneiric.shell)
     ↓
-AkoshaShell (akosha.shell.adapter)
+AkoshaShell (akosha.shell.component)
     ├── SessionEventEmitter (session tracking)
     ├── Intelligence commands (aggregate, search, detect, graph, trends)
     └── Custom banner and namespace

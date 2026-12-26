@@ -1,4 +1,4 @@
-"""Akosha admin shell adapter for distributed intelligence.
+"""Akosha admin shell component for distributed intelligence.
 
 This module extends the Oneiric AdminShell with Akosha-specific functionality
 for distributed intelligence operations including aggregation, search,

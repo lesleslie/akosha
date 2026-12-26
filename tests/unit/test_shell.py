@@ -68,12 +68,12 @@ class TestAkoshaShell:
 
     def test_component_version_unknown_on_lookup_failure(self, akosha_shell, monkeypatch):
         """Version lookup failures should fall back to an unknown marker."""
-        import akosha.shell.adapter as adapter_module
+        import akosha.shell.component as component_module
 
         def raise_lookup_error(*args, **kwargs):
             raise RuntimeError("missing metadata")
 
-        monkeypatch.setattr(adapter_module.importlib.metadata, "version", raise_lookup_error)
+        monkeypatch.setattr(component_module.importlib.metadata, "version", raise_lookup_error)
 
         assert akosha_shell._get_component_version() == "unknown"
 

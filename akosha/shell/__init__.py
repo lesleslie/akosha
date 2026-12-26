@@ -4,6 +4,6 @@ This module provides an interactive IPython shell with Akosha-specific
 commands and session tracking capabilities.
 """
 
-from akosha.shell.adapter import AkoshaShell
+from akosha.shell.component import AkoshaShell
 
 __all__ = ["AkoshaShell"]

@@ -83,7 +83,7 @@ ______________________________________________________________________
 
 - **`docs/ADMIN_SHELL.md:30-136`** documents 5 commands (`aggregate`, `search`,
   `detect`, `graph`, `trends`) — all return `{"status":"stub", ...}` envelopes
-  at `akosha/shell/adapter.py:115,146,177,208,241`
+  at `akosha/shell/component.py:115,146,177,208,241`
 - **`docs/QUICK_REFERENCE.md`** describes Oneiric `AdapterMetadata` /
   `register_adapter_metadata` pattern that was never implemented; Phase 1–5
   checklists all marked done against nonexistent work

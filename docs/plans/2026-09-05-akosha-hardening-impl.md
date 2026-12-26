@@ -39,7 +39,7 @@ ______________________________________________________________________
 |---|---|
 | `akosha/storage/cold_store.py` | Modified. Real `_upload_to_storage` via Oneiric storage adapter; add `storage_backend`, `initialize()`, `close()`. |
 | `akosha/mcp/server.py` | Modified. Real `/health` and `/healthz` handlers; add `_check_dependency_health`. |
-| `akosha/shell/adapter.py` | Modified. Replace five `TODO: Implement` shell commands with stub-status responses. |
+| `akosha/shell/component.py` | Modified. Replace five `TODO: Implement` shell commands with stub-status responses. |
 | `akosha/api/middleware.py` | Verified. `aiohttp` import intentional; pin in `pyproject.toml`. |
 | `akosha/cli.py` | Modified. Narrow `except` to `PackageNotFoundError`; export `_health_probe`. |
 | `akosha/ingestion/orchestrator.py` | Modified. Replace `last_heartbeat` self-attestation with `DependencyConfig` ping. |
@@ -478,19 +478,19 @@ liveness-only."
 
 **Files:**
 
-- Modify: `akosha/shell/adapter.py:115-261`
-- Test: `tests/unit/test_shell_adapter.py` (new)
+- Modify: `akosha/shell/component.py:115-261`
+- Test: `tests/unit/test_shell_component.py` (new)
 
 **Interfaces:**
 
 - Produces: every `AkoshaShell._X` method now returns `{"status": "stub", "command": "X", "message": "..."}` instead of `{"status": "success", "count": 0, ...}`.
 
-- [ ] **Step 1: Write failing test in `tests/unit/test_shell_adapter.py`**
+- [ ] **Step 1: Write failing test in `tests/unit/test_shell_component.py`**
 
 ```python
 from __future__ import annotations
 
-from akosha.shell.adapter import AkoshaShell
+from akosha.shell.component import AkoshaShell
 
 
 def test_aggregate_returns_stub_status() -> None:
@@ -526,10 +526,10 @@ def test_trends_returns_stub_status() -> None:
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cd /Users/les/Projects/akosha && .venv/bin/pytest tests/unit/test_shell_adapter.py -v`
+Run: `cd /Users/les/Projects/akosha && .venv/bin/pytest tests/unit/test_shell_component.py -v`
 Expected: 5 failures, each asserting `status == "success"` (the current fake value).
 
-- [ ] **Step 3: Replace the five stub method bodies in `akosha/shell/adapter.py`**
+- [ ] **Step 3: Replace the five stub method bodies in `akosha/shell/component.py`**
 
 For each of `_aggregate`, `_search`, `_detect`, `_graph`, `_trends` at lines 115-261, replace the body:
 
@@ -548,13 +548,13 @@ For each of `_aggregate`, `_search`, `_detect`, `_graph`, `_trends` at lines 115
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cd /Users/les/Projects/akosha && .venv/bin/pytest tests/unit/test_shell_adapter.py -v`
+Run: `cd /Users/les/Projects/akosha && .venv/bin/pytest tests/unit/test_shell_component.py -v`
 Expected: 5 passed.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/les/Projects/akosha && git -c user.email='les@wedgwoodwebworks.com' -c user.name='les' add akosha/shell/adapter.py tests/unit/test_shell_adapter.py
+cd /Users/les/Projects/akosha && git -c user.email='les@wedgwoodwebworks.com' -c user.name='les' add akosha/shell/component.py tests/unit/test_shell_component.py
 git -c user.email='les@wedgwoodwebworks.com' -c user.name='les' commit -m "fix(akosha): IPython shell commands surface 'stub' instead of fake success
 
 audit C3: Five shell commands (_aggregate, _search, _detect, _graph,
@@ -716,7 +716,7 @@ Audit on 2026-09-05 found production data-loss path (ColdStore), misleading heal
 New test files:
 - `tests/unit/test_cold_store.py` — 3 tests (local write, adapter construction, close)
 - `tests/unit/test_mcp_health.py` — 2 tests (200 OK, 503 degraded)
-- `tests/unit/test_shell_adapter.py` — 5 tests (one per stubbed command)
+- `tests/unit/test_shell_component.py` — 5 tests (one per stubbed command)
 - `tests/unit/test_dependencies.py` — 2 tests (aiohttp declared, import sites covered)
 - `tests/unit/test_version_sync.py` — 5 reconciled + 1 regression test
 

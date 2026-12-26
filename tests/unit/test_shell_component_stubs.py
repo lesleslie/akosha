@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from akosha.shell.adapter import AkoshaShell
+from akosha.shell.component import AkoshaShell
 
 
 @pytest.fixture
