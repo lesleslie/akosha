@@ -236,3 +236,20 @@ otel:
       - "session-buddy"
       - "oneiric"
       - "crackerjack"
+
+# Rerank stage (fleet standardisation §3.4):
+# retrieve (vector) -> fuse with FTS (RRF) -> rerank -> top-k.
+#
+# The ranker is a separately configured leg with its own model, width and
+# space id, deliberately NOT the index space, so it can change without
+# re-embedding the corpus. Today the populator is deferred (a hosted
+# cross-encoder needs a second provider and credential), so the stage is a
+# documented pass-through: the search response reports
+# ``rerank: {model, applied, reordered}`` with ``applied: false`` and
+# ``reordered: false``, and /health reports this leg separately from the
+# index space. ``space_id`` must not equal the index space id; it defaults
+# to ``rerank:<model>:<dimensions>`` when omitted.
+rerank:
+  model: "text-embedding-3-large"
+  dimensions: 1024
+  space_id: "rerank:text-embedding-3-large:1024"

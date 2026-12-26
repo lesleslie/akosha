@@ -53,6 +53,7 @@ else:
 
 
 from akosha.constants import DEFAULT_MCP_PORT
+from akosha.processing.rerank import RerankConfig
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ __all__ = [
     "HotStorageConfig",
     "OTelConfig",
     "OTelReceiverConfig",
+    "RerankConfig",
     "ResourceValidatorConfig",
     "SpansSubstrateConfig",
     "WarmStorageConfig",
@@ -887,6 +889,15 @@ class AkoshaConfig(OneiricMCPConfig):
             "and the legacy trace-ingester poller gate. Declared here because "
             "get_config drops any key absent from AkoshaConfig.model_fields, "
             "silently."
+        ),
+    )
+    rerank: RerankConfig = Field(
+        default_factory=RerankConfig,
+        description=(
+            "Rerank leg of the retrieval pipeline (fleet standardisation "
+            "§3.4). Configured separately from the index space so the ranker "
+            "can change without re-embedding the corpus; the stage is a "
+            "pass-through while the populator is deferred."
         ),
     )
     resource_validator: ResourceValidatorConfig = Field(

@@ -2315,6 +2315,10 @@ def create_app(mode: Any | None = None) -> FastMCP:
             # ------------------------------------------------------------------
             signer_feed_state = _lifespan_init_signer_feed_state()
 
+            from akosha.processing.rerank import resolve_rerank_config
+
+            rerank_config = resolve_rerank_config()
+
             # Register a default health probe that surfaces the state of every
             # in-process data feed. Phase 4: body delegates per-feed evaluation
             # to ``mcp_common.health.aggregator.aggregate_feed_states`` (plan §5).
@@ -2632,6 +2636,21 @@ def create_app(mode: Any | None = None) -> FastMCP:
                         "ok": True,
                         "mode": "real" if is_avail else "fallback",
                     }
+
+                # Retrieval pipeline observability (fleet standardisation §3.4):
+                # report the index space and the ranker leg (model + its own
+                # space id) separately. Informational only: the rerank stage is
+                # a pass-through while the populator is deferred, so this check
+                # never degrades /health.
+                from akosha.processing.rerank import (
+                    build_retrieval_health,
+                    resolve_index_space,
+                )
+
+                checks["retrieval"] = build_retrieval_health(
+                    resolve_index_space(hot_store, embedding_service),
+                    rerank_config,
+                )
 
                 # Cold storage: optional; ``None`` means the mode disabled it.
                 checks["cold_storage"] = (

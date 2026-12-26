@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from akosha.processing.analytics import TimeSeriesAnalytics
     from akosha.processing.embeddings import EmbeddingService
     from akosha.processing.knowledge_graph import KnowledgeGraphBuilder
+    from akosha.processing.rerank import RerankStage
 
 from akosha.mcp.validation import (
     AddEvalMetricRequest,
@@ -40,6 +41,7 @@ from akosha.mcp.validation import (
     validate_request,
 )
 from akosha.observability import record_counter
+from akosha.processing.rerank import resolve_rerank_stage
 from akosha.security import require_auth
 
 
@@ -49,6 +51,7 @@ def register_akosha_tools(
     analytics_service: TimeSeriesAnalytics | None = None,
     graph_builder: KnowledgeGraphBuilder | None = None,
     hot_store: Any | None = None,
+    rerank_stage: RerankStage | None = None,
 ) -> None:
     """Register all Akosha MCP tools.
 
@@ -70,6 +73,9 @@ def register_akosha_tools(
         hot_store: Optional HotStore for ``akosha_search_all_systems`` to query. When
             ``None`` (lite mode / CI), ``akosha_search_all_systems`` falls back to an
             informational result instead of crashing.
+        rerank_stage: Optional configured rerank stage for the search pipeline.
+            When ``None``, the stage is resolved from layered config (a
+            pass-through while the ranker populator is deferred).
 
     Example:
         >>> from fastmcp import FastMCP
@@ -86,7 +92,9 @@ def register_akosha_tools(
         ... )
     """
     register_embedding_tools(registry, embedding_service)
-    register_search_tools(registry, embedding_service, hot_store=hot_store)
+    register_search_tools(
+        registry, embedding_service, hot_store=hot_store, rerank_stage=rerank_stage
+    )
     register_analytics_tools(registry, analytics_service)
     register_graph_tools(registry, graph_builder)
 
@@ -257,6 +265,7 @@ def register_search_tools(
     registry: FastMCPToolRegistry,
     embedding_service: EmbeddingService | None,
     hot_store: Any | None = None,
+    rerank_stage: RerankStage | None = None,
 ) -> None:
     """Register cross-system search tools.
 
@@ -271,6 +280,9 @@ def register_search_tools(
         hot_store: Optional HotStore for vector retrieval. When ``None``,
             ``akosha_search_all_systems`` returns a single informational fallback
             row instead of a crash. Defaults to ``None``.
+        rerank_stage: Optional configured rerank stage. When ``None``, the
+            stage is resolved from layered config. The stage is a
+            documented pass-through while the ranker populator is deferred.
 
     Tools registered:
         - akosha_search_all_systems: Semantic search across all system memories
@@ -283,6 +295,8 @@ def register_search_tools(
             "(likely lite mode). akosha_search_all_systems will be unavailable."
         )
         return
+
+    stage = rerank_stage if rerank_stage is not None else resolve_rerank_stage()
 
     from akosha.mcp.tools.tool_registry import ToolCategory, ToolMetadata
 
@@ -338,6 +352,11 @@ def register_search_tools(
                     - similarity (float): Semantic similarity score (0-1)
                     - timestamp (str): ISO timestamp of conversation
                 - mode (str): "real" or "fallback" embedding mode
+                - rerank (dict): Rerank stage metadata —
+                  ``{"model": str, "applied": bool, "reordered": bool}``.
+                  ``applied`` and ``reordered`` are False while the rerank
+                  populator is deferred and the stage passes candidates
+                  through unchanged.
 
         Raises:
             ValueError: If query is empty or validation fails.
@@ -427,11 +446,17 @@ def register_search_tools(
                 }
             ]
 
+        # Rerank stage (fleet standardisation §3.4): pass-through today, but
+        # the stage boundary and its observability fields are always present.
+        outcome = await stage.rerank(query, results, top_k=limit)
+        results = outcome.candidates
+
         return {
             "query": query,
             "total_results": len(results),
             "results": results,
             "mode": mode,
+            "rerank": outcome.metadata(),
         }
 
 
