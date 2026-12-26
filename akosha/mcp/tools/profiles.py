@@ -63,10 +63,10 @@ REGISTRATION_DESCRIPTIONS: dict[str, str] = {
     "register_pycharm_tools": "IDE diagnostics, regex search, function-usage lookup, and import analysis via PyCharm",
     "register_otel_query_tools": "OTel trace queries by system_id and attribute filters (Bodai feedback loop)",
     "register_otel_span_tools": (
-        "spans_substrate read path: keyset-paginated span search (R-2) and "
-        "per-pair health aggregate (R-3); plus the retention sweep trigger, "
-        "the one mutating operation on the substrate. Sibling "
-        "query_local_traces reads the legacy trace table"
+        "OTel substrate read path: keyset-paginated span search (R-2), "
+        "per-pair health aggregate (R-3), and metrics_substrate point search; "
+        "plus the retention sweep trigger, the one mutating operation on the "
+        "substrate. Sibling query_local_traces reads the legacy trace table"
     ),
     "register_fitness_tools": "Fitness analysis for Bodai routing feedback loop (failure rate, p99 latency per task class)",
     "register_eventbridge_tools": "EventBridge publisher: emit Akosha analytics events to the unified Bodai queue",
@@ -116,6 +116,7 @@ REGISTRATION_TOOLS: dict[str, list[str]] = {
     "register_otel_span_tools": [
         "akosha_search_spans",
         "akosha_spans_summary",
+        "akosha_search_metrics",
         "akosha_force_retention_sweep",
     ],
     "register_fitness_tools": [

@@ -337,6 +337,28 @@ def test_registration_passes_config_declared_pairs_to_analyzer(
     assert captured["a"]._declared_pairs == [("code_generation", "least_loaded")]
 
 
+def test_settings_declare_a_curated_pair_inventory() -> None:
+    """The committed settings actually populate ``declared_pairs``.
+
+    The config field and its parser existed, but no settings file set it — so
+    the analyzer registered with zero pairs and
+    ``akosha_run_fitness_analysis`` returned ``no_data`` on every cycle. The
+    inventory must match the real emitter vocabulary (``task_class``
+    ``mcp_tool_call`` with the canonical tool name as ``selector``) and must
+    not become the 15x5 cross-product.
+    """
+    from akosha.config import get_config
+
+    raw = get_config().spans_substrate.declared_pairs
+    assert raw, "settings/akosha.yaml must declare the fitness pair inventory"
+
+    pairs = gr._declared_pairs()
+    assert pairs
+    assert all(task_class == "mcp_tool_call" for task_class, _ in pairs)
+    assert all(selector for _, selector in pairs)
+    assert len(pairs) < 75, "the inventory must be curated, never the cross-product"
+
+
 def SpanQueryFor(store: HotStore) -> Any:
     """Small indirection so the tests read as analyzer wiring, not plumbing."""
     from akosha.storage.span_query import SpanQuery

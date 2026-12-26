@@ -164,6 +164,65 @@ async def test_local_traces_feed_handles_missing_spans_table(
     assert state.last_error_at is None
 
 
+@pytest.mark.asyncio
+async def test_local_traces_feed_timestamps_come_from_the_receiver_not_code_graphs(
+    store: HotStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The feed's timestamp/error reflect the live trace producer.
+
+    ``local_traces_feed`` is sourced from the OTLP receiver
+    (``spans_substrate``) and the event subscriber (``conversations``). The
+    code-graph ingester's poll time belongs to ``code_graphs_feed``; using it
+    here made a stale trace feed look freshly updated whenever code graphs
+    were still being indexed. The receiver's error time must also appear in
+    ``last_error_at`` because its error count is in ``errors_total``.
+    """
+    monkeypatch.setattr(server_mod, "_kg_refresh_cycles", 0)
+    monkeypatch.setattr(server_mod, "_kg_refresh_errors", 0)
+    monkeypatch.setattr(server_mod, "_kg_refresh_last_error_at", None)
+    monkeypatch.setattr(
+        server_mod,
+        "_code_graph_ingester",
+        SimpleNamespace(_last_poll_at=999.0),
+    )
+    monkeypatch.setattr(server_mod, "_otel_trace_ingester", None)
+    receiver = server_mod._OtelReceiverFeed(
+        running=True,
+        cycles_total=1,
+        batches_total=1,
+        errors_total=0,
+        last_batch_at=1234.5,
+        last_error_at=2345.5,
+        http_port=None,
+    )
+
+    state, _count = await _local_traces_feed_state(store, True, receiver)
+
+    assert state.last_updated_timestamp == 1234.5
+    assert state.last_error_at == 2345.5
+
+
+@pytest.mark.asyncio
+async def test_local_traces_feed_does_not_borrow_code_graph_poll_time(
+    store: HotStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server_mod, "_kg_refresh_cycles", 0)
+    monkeypatch.setattr(server_mod, "_kg_refresh_errors", 0)
+    monkeypatch.setattr(server_mod, "_kg_refresh_last_error_at", None)
+    monkeypatch.setattr(
+        server_mod,
+        "_code_graph_ingester",
+        SimpleNamespace(_last_poll_at=999.0),
+    )
+    monkeypatch.setattr(server_mod, "_otel_trace_ingester", None)
+
+    state, _count = await _local_traces_feed_state(store, True, _receiver_feed())
+
+    assert state.last_updated_timestamp is None
+
+
 # ── raised feed counts are logged and surface as error state ─────────────
 
 

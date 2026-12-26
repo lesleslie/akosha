@@ -336,7 +336,7 @@ module was removed in 2026 hardening, and the rest of the top-level
 - Input validation (Pydantic schemas)
 - Security logging (SIEM integration)
 
-**Tools**: 32–34 MCP tools exposed via FastMCP (FULL profile); discoverable
+**Tools**: 32–35 MCP tools exposed via FastMCP (FULL profile); discoverable
 via the `discover_tools` meta-tool. See `akosha/mcp/tools/profiles.py:REGISTRATION_TOOLS`
 for the authoritative list.
 
@@ -551,7 +551,7 @@ Components delivered:
 - ✅ Three-tier storage architecture (Hot/Warm/Cold)
 - ✅ Basic ingestion pipeline (pull-based worker)
 - ✅ Knowledge graph construction
-- ✅ MCP server framework (tool count grew to 32–34 in FULL profile; see `akosha/mcp/tools/profiles.py`)
+- ✅ MCP server framework (tool count grew to 32–35 in FULL profile; see `akosha/mcp/tools/profiles.py`)
 - ✅ Sharding layer (256 shards, consistent hashing)
 - ✅ Tier aging service (Hot→Warm→Cold)
 
@@ -567,7 +567,7 @@ Components delivered:
 - ✅ ONNX embedding service (with deterministic fallback)
 - ✅ Time-series analytics (trend, anomaly, correlation)
 - ✅ Knowledge graph with bidirectional BFS
-- ✅ MCP tools expanded (current count: 32–34 in FULL profile)
+- ✅ MCP tools expanded (current count: 32–35 in FULL profile)
 - ✅ L1 in-process cache (DuckDB); L2 Redis configured but the `akosha/cache/` package is removed
 
 **Coverage**: 76-97% for Phase 2 components

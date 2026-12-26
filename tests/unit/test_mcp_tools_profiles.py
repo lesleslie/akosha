@@ -138,9 +138,9 @@ def test_readme_tool_count_matches_full_registrations() -> None:
 
     readme = Path(__file__).resolve().parents[2] / "README.md"
     text = readme.read_text(encoding="utf-8")
-    # FULL count is 34 = sum of all groups registered in REGISTRATION_TOOLS.
+    # FULL count is 35 = sum of all groups registered in REGISTRATION_TOOLS.
     # Each register_*_group contributes at least 1 tool. ``loaded_count +
-    # not_loaded_count == 34`` is pinned in this file's
+    # not_loaded_count == 35`` is pinned in this file's
     # ``test_register_all_tools_full_profile_and_discovery`` (the
     # filtered "session" query case). Phase 1 added
     # ``akosha_list_skills`` + ``akosha_get_skill`` (26 → 28); Phase 3/4
@@ -148,8 +148,8 @@ def test_readme_tool_count_matches_full_registrations() -> None:
     # ``akosha_list_ecosystem_skills`` (28 → 31); read-path R-2 added
     # ``akosha_search_spans`` (31 → 32) and R-3 ``akosha_spans_summary`` (32 → 33);
     # the retention sweep trigger added ``akosha_force_retention_sweep``
-    # (33 → 34).
-    expected_count = 34
+    # (33 → 34); the metrics reader added ``akosha_search_metrics`` (34 → 35).
+    expected_count = 35
     assert f"({expected_count} tools)" in text, (
         f"README.md tool count missing '({expected_count} tools)'; "
         f"checking that the FULL profile claim matches the registration"

@@ -381,10 +381,10 @@ akosha start --host 0.0.0.0 --port 8682
 ### MCP Tools (Profile-Gated Inventory)
 
 Akosha exposes its tools via the `AKOSHA_TOOL_PROFILE` environment variable.
-The list below is the **FULL profile** (34 tools), which is the default.
+The list below is the **FULL profile** (35 tools), which is the default.
 Profiles: **MINIMAL** (9 tools, health plus published-agent and ecosystem-skill
 discovery) → **STANDARD** (19 tools, adds core memory aggregation and the
-signed skill catalog) → **FULL** (34 tools, adds Session-Buddy, PyCharm, OTel,
+signed skill catalog) → **FULL** (35 tools, adds Session-Buddy, PyCharm, OTel,
 fitness, EventBridge, and cross-repo integrations).
 
 Source of truth: [`akosha/mcp/tools/profiles.py`](akosha/mcp/tools/profiles.py),
@@ -427,10 +427,11 @@ Source of truth: [`akosha/mcp/tools/profiles.py`](akosha/mcp/tools/profiles.py),
 
 - `query_local_traces` - Query OTel traces by task class + time window
 
-**Spans Substrate (3):**
+**OTel Substrate (4):**
 
 - `akosha_search_spans` - Browse stored OTel spans with keyset pagination (exact-match filters, bounded pages)
 - `akosha_spans_summary` - Per-pair health aggregate: scored span count, failure count, p99 latency
+- `akosha_search_metrics` - Browse stored OTel metric points newest-first (exact-match filters, bounded pages)
 - `akosha_force_retention_sweep` - Run the retention sweep now instead of waiting out the 6-hour interval
 
 **Fitness Analyzer (2):**

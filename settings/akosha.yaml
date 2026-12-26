@@ -212,6 +212,22 @@ spans_substrate:
   # the task runs and does nothing, and the retention runbook's
   # "sweep never started" alert correctly does not fire.
   retention_sweep_interval_hours: 6
+  # FitnessAnalyzer declared (task_class, selector) inventory.
+  #
+  # Emitter: mcp_common.server.telemetry.FastMCPOpenTelemetryMiddleware (and
+  # mahavishnu.mcp.tool_call_middleware.ToolCallEnrichmentMiddleware) stamp
+  # task_class="mcp_tool_call" and selector=<canonical tool name> on every
+  # tools/call span. A pair enters this inventory only with a named emitter
+  # expected to produce it; do NOT replace this with the 15x5 routing
+  # cross-product. A declared pair that goes quiet is reported with
+  # samples=0, so "idle" stays distinguishable from "broken".
+  declared_pairs:
+    - "mcp_tool_call:discover_tools"
+    - "mcp_tool_call:get_health"
+    - "mcp_tool_call:akosha_search_all_systems"
+    - "mcp_tool_call:akosha_get_system_metrics"
+    - "mcp_tool_call:mahavishnu_pool_route_execute"
+    - "mcp_tool_call:mahavishnu_pool_health"
 
 # OTLP receiver tooling (v7 §11.4 / §13.6).
 #

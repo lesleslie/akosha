@@ -938,20 +938,21 @@ async def _local_traces_feed_state(
         if _otel_trace_ingester is not None
         else None
     )
-    code_graphs_last_poll = (
-        getattr(_code_graph_ingester, "_last_poll_at", None)
-        if _code_graph_ingester is not None
-        else None
-    )
-    last_poll_candidates = [t for t in (code_graphs_last_poll, otel_last_poll) if t is not None]
-    local_traces_last_poll = max(last_poll_candidates) if last_poll_candidates else None
+    # The feed's data comes from the OTLP receiver (spans_substrate) and
+    # the event subscriber (conversations). The code-graph ingester's poll
+    # time belongs to code_graphs_feed, not here: reporting it as this
+    # feed's last update made a stale trace feed look freshly updated
+    # whenever code graphs were still being indexed.
+    local_traces_last_updated = _latest_timestamp(receiver.last_batch_at, otel_last_poll)
     last_error_candidates = [
-        t for t in (_kg_refresh_last_error_at, otel_last_error) if t is not None
+        t
+        for t in (receiver.last_error_at, _kg_refresh_last_error_at, otel_last_error)
+        if t is not None
     ]
     local_traces_last_error = _latest_timestamp(*last_error_candidates, read_error_at)
     local_traces_state = HealthFeedState(
         entities_count=local_traces_count,
-        last_updated_timestamp=local_traces_last_poll,
+        last_updated_timestamp=local_traces_last_updated,
         cycles_total=_kg_refresh_cycles + receiver.cycles_total,
         errors_total=(
             _kg_refresh_errors + receiver.errors_total + (1 if read_error_at is not None else 0)

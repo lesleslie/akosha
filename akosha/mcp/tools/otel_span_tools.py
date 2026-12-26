@@ -1,9 +1,10 @@
-"""``spans_substrate`` browse tools (read-path R-2).
+"""OTel substrate browse tools (read-path R-2 + metrics_substrate read surface).
 
-Thin MCP boundary over :class:`~akosha.storage.span_query.SpanQuery`. The SQL,
-the keyset cursor, and the "table may not exist yet" contract all live in R-1;
-this module contributes exactly four things the boundary needs and nothing
-else:
+Thin MCP boundary over :class:`~akosha.storage.span_query.SpanQuery` and
+:class:`~akosha.storage.metrics_query.MetricsQuery`. The SQL, the keyset
+cursor, and the "table may not exist yet" contract all live in the storage
+modules; this module contributes exactly four things the boundary needs and
+nothing else:
 
 * **the shared store.** The tool reads the lifespan's ``HotStore`` via
   ``get_shared_hot_store()`` and never opens a second connection (spec §4.1).
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from akosha.storage.metrics_query import MetricsQuery
 from akosha.storage.span_query import SpanQuery, SpanSummary
 
 DEFAULT_PAGE_SIZE = 50
@@ -181,3 +183,59 @@ def register_otel_span_tools(app: Any) -> None:
             cutoff_unix_nano=cutoff_unix_nano,
         )
         return summary.model_dump()
+
+    @app.tool(name="akosha_search_metrics")
+    async def akosha_search_metrics(
+        metric_name: str | None = None,
+        service_name: str | None = None,
+        service_namespace: str | None = None,
+        data_type: str | None = None,
+        since_unix_nano: int | None = None,
+        until_unix_nano: int | None = None,
+        limit: int = DEFAULT_PAGE_SIZE,
+    ) -> list[dict[str, Any]]:
+        """Search stored OpenTelemetry metric points, newest first.
+
+        Reads ``metrics_substrate`` — the durable table the OTLP
+        MetricsService receiver writes. Before this tool the only reader was
+        the ``/health`` counter, so an operator could see rows landing but
+        never what they contained.
+
+        Filters are exact-match and all optional; an omitted filter is not
+        applied. ``since_unix_nano`` is inclusive, ``until_unix_nano``
+        exclusive, both against ``ts`` — the producer's sample timestamp in
+        Unix nanoseconds. That is the OTLP data point's own clock, not a
+        server receive clock (``spans_substrate.received_at_unix_nano`` is
+        the receive clock and is a different column on a different table).
+
+        ``value_sum`` carries the sample for gauge and sum points;
+        histogram and summary points carry ``value_sum``/``value_count``/
+        min/max and, for histograms, ``buckets_json``.
+
+        ``limit`` is clamped to [1, 500]. Results are bounded; narrow the
+        time window or metric filter to inspect a series rather than paging.
+
+        Returns:
+            The matching metric points, newest first, as dicts. An empty
+            list means nothing matched, which includes the case where no
+            metrics have been received yet — it is never an error.
+        """
+        from akosha.mcp.server import get_shared_hot_store
+
+        store = get_shared_hot_store()
+        if store is None:
+            # No receiver means no DDL means no rows. Same contract as
+            # akosha_search_spans.
+            return []
+
+        page = max(1, min(limit, MAX_PAGE_SIZE))
+        points = await MetricsQuery(store).search(
+            metric_name=metric_name,
+            service_name=service_name,
+            service_namespace=service_namespace,
+            data_type=data_type,
+            since_unix_nano=since_unix_nano,
+            until_unix_nano=until_unix_nano,
+            limit=page,
+        )
+        return [point.model_dump() for point in points]

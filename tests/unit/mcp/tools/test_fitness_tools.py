@@ -115,6 +115,22 @@ async def test_run_fitness_analysis_returns_no_data_when_no_signals() -> None:
     assert "No traces collected" in result["message"]
 
 
+@pytest.mark.asyncio
+async def test_run_fitness_analysis_distinguishes_empty_inventory_from_no_traces() -> None:
+    """An empty declared inventory is not \"no traces collected\"."""
+    analyzer = MagicMock()
+    analyzer._declared_pairs = []
+    analyzer.run_fitness_analysis = AsyncMock(return_value={})
+    init_fitness_analyzer(analyzer)
+
+    app = FakeApp()
+    register_fitness_tools(app)
+
+    result = await app.tools["akosha_run_fitness_analysis"]()
+    assert result["status"] == "no_data"
+    assert "No declared (task_class, selector) pairs configured" in result["message"]
+
+
 # ---------------------------------------------------------------------------
 # akosha_run_fitness_analysis — completed path
 # ---------------------------------------------------------------------------

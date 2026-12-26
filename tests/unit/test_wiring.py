@@ -205,6 +205,17 @@ async def test_w0_discover_tools_schema(monkeypatch: pytest.MonkeyPatch) -> None
     tools = await app.list_tools()
     discover = next(t for t in tools if t.name == "discover_tools")
 
+    # The input schema contract is mcp-common's: exactly one optional `query`
+    # parameter, no advertised capability gate (mcp-common does not implement
+    # the routable-worker snapshot) and no bypass parameter.
+    schema = discover.parameters
+    assert schema["type"] == "object"
+    assert schema.get("additionalProperties") is False
+    assert set(schema["properties"]) == {"query"}
+    query_schema = schema["properties"]["query"]
+    assert query_schema.get("default") is None
+    assert {"type": "string"} in query_schema.get("anyOf", [])
+
     # The handler signature is (query: str | None) -> list[dict].
     # FastMCP Tool exposes ``fn`` for direct invocation.
     result = await discover.fn(query=None)

@@ -72,6 +72,15 @@ def register_fitness_tools(app: Any) -> None:
             signals = await _fitness_analyzer.run_fitness_analysis()
 
             if not signals:
+                declared = getattr(_fitness_analyzer, "_declared_pairs", None)
+                if isinstance(declared, list) and not declared:
+                    return {
+                        "status": "no_data",
+                        "message": (
+                            "No declared (task_class, selector) pairs configured; "
+                            "FitnessAnalyzer has nothing to report."
+                        ),
+                    }
                 return {
                     "status": "no_data",
                     "message": "No traces collected in this cycle.",

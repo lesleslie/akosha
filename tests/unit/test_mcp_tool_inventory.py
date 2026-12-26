@@ -90,6 +90,7 @@ _DOC_TOOLS: set[str] = {
     "query_local_traces",
     "akosha_search_spans",
     "akosha_spans_summary",
+    "akosha_search_metrics",
     "akosha_force_retention_sweep",
     "akosha_run_fitness_analysis",
     "akosha_get_fitness_analyzer_status",
@@ -141,20 +142,21 @@ def test_readme_inventory_has_no_phantom_tools() -> None:
 
 @pytest.mark.unit
 def test_full_profile_count_matches_documented_count() -> None:
-    """Total FULL-profile tool count must equal the README's claim (34).
+    """Total FULL-profile tool count must equal the README's claim (35).
 
     Phase 1 added 2 tools (``akosha_list_skills`` + ``akosha_get_skill``)
     → 28. Phase 3/4 added 3 more (``akosha_list_agents``,
     ``akosha_get_agent``, ``akosha_list_ecosystem_skills``) → 31. Read-path R-2
     added ``akosha_search_spans`` → 32; R-3 added ``akosha_spans_summary`` → 33.
     The retention sweep trigger added ``akosha_force_retention_sweep`` → 34.
+    The metrics reader added ``akosha_search_metrics`` → 35.
     """
     registered = {t for tools in REGISTRATION_TOOLS.values() for t in tools}
     documented = _read_readme_tools()
     documented_tools = {name for name in documented if "_" in name}
-    assert len(registered) == 34, f"Expected 34 FULL-profile tools, found {len(registered)}"
-    assert len(documented_tools) == 34, (
-        f"README documents {len(documented_tools)} tools but expected 34"
+    assert len(registered) == 35, f"Expected 35 FULL-profile tools, found {len(registered)}"
+    assert len(documented_tools) == 35, (
+        f"README documents {len(documented_tools)} tools but expected 35"
     )
 
 
@@ -221,8 +223,7 @@ def test_shared_baseline_names_stay_bare() -> None:
     registered = {name for tools in REGISTRATION_TOOLS.values() for name in tools}
     shared_registered = SHARED_BASELINE_TOOLS & registered
     assert shared_registered, (
-        "expected the shared baseline in REGISTRATION_TOOLS: "
-        f"{sorted(SHARED_BASELINE_TOOLS)}"
+        f"expected the shared baseline in REGISTRATION_TOOLS: {sorted(SHARED_BASELINE_TOOLS)}"
     )
     prefixed = sorted(name for name in shared_registered if name.startswith("akosha_"))
     assert not prefixed, f"Shared-baseline tools must stay bare: {prefixed}"
