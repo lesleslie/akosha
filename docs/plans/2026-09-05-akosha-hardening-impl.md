@@ -58,7 +58,7 @@ ______________________________________________________________________
 | `tests/unit/mcp/tools/test_fitness_tools.py` | New. ≥6 tests. |
 | `tests/unit/processing/test_deduplication.py` | New. ≥8 tests. |
 | `tests/unit/mcp/tools/test_tool_registry.py` | New. ≥6 tests. |
-| `tests/unit/observability/test_eventbridge_adapter.py` | New. ≥4 tests with real assertions. |
+| `tests/unit/test_eventbridge_publisher.py` | Extended. ≥4 tests with real assertions. |
 | `tests/unit/storage/test_aging.py` | New. ≥6 tests including `test_quantize_roundtrip_within_eps`. |
 | `tests/unit/test_test_quality.py` | New. `test_no_empty_tests` guard. |
 | 382 in-place rewrites of empty tests | Across ~12 test files (Wave 4). |
@@ -1179,7 +1179,7 @@ git -c user.email='les@wedgwoodwebworks.com' -c user.name='les' commit -m "test(
 
 ### Task 2.4e: `tests/unit/mcp/tools/test_tool_registry.py` (≥6 tests)
 
-### Task 2.4f: `tests/unit/observability/test_eventbridge_adapter.py` (≥4 tests with real assertions, replacing the 1-test no-op)
+### Task 2.4f: `tests/unit/test_eventbridge_publisher.py` (≥4 tests with real assertions, replacing the 1-test no-op)
 
 ### Task 2.4g: `tests/unit/test_main_entrypoints.py` (≥4 smoke tests via subprocess)
 
@@ -1233,7 +1233,7 @@ def test_akosha_main_module_version() -> None:
 
 - [ ] **Step 8: Run all Wave 2 new tests**
 
-Run: `cd /Users/les/Projects/akosha && .venv/bin/pytest tests/unit/processing/test_fitness_analyzer.py tests/unit/mcp/test_client.py tests/unit/cli/commands/test_migrate.py tests/unit/mcp/tools/test_fitness_tools.py tests/unit/mcp/tools/test_tool_registry.py tests/unit/observability/test_eventbridge_adapter.py tests/unit/test_main_entrypoints.py -v`
+Run: `cd /Users/les/Projects/akosha && .venv/bin/pytest tests/unit/processing/test_fitness_analyzer.py tests/unit/mcp/test_client.py tests/unit/cli/commands/test_migrate.py tests/unit/mcp/tools/test_fitness_tools.py tests/unit/mcp/tools/test_tool_registry.py tests/unit/test_eventbridge_publisher.py tests/unit/test_main_entrypoints.py -v`
 Expected: all passing.
 
 - [ ] **Step 9: Run full suite with coverage**
@@ -1253,7 +1253,7 @@ Append to `docs/feature-tracking/2026-09-05-akosha-hardening.md`:
 1. **H1**: `_compute_graph_similarity` propagates errors.
 2. **H2**: `DeduplicationService` uses MinHash (was SHA-256 no-op).
 3. **H3**: INT8 quantization has clipping + scale persistence.
-4. Zero-coverage tests: fitness_analyzer, mcp/client, cli/commands/migrate, fitness_tools, tool_registry, eventbridge_adapter, main_entrypoints.
+4. Zero-coverage tests: fitness_analyzer, mcp/client, cli/commands/migrate, fitness_tools, tool_registry, eventbridge_publisher, main_entrypoints.
 ```
 
 Bump version to 0.14.5. Run `uv lock`. Commit:

@@ -18,7 +18,7 @@ import pytest
 
 from akosha.config import AkoshaConfig, EventBridgeConfig
 from akosha.observability import eventbridge_publisher
-from akosha.observability.eventbridge_adapter import EventBridgePublisher
+from akosha.observability.eventbridge_publisher import EventBridgePublisher
 from akosha.observability.eventbridge_resolver import wire_eventbridge_publisher
 
 

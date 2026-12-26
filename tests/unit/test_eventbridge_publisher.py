@@ -1,5 +1,10 @@
 """Unit tests for ``akosha.observability.eventbridge_publisher``.
 
+Covers both halves of the publisher module: the ``publish_*`` helpers
+that turn Akosha analytics notifications into canonical Oneiric
+envelopes, and :class:`EventBridgePublisher`, the relay that forwards
+an envelope to Oneiric's ``EventBridge.emit(topic, payload, headers)``.
+
 Mirrors the test pattern from
 ``mahavishnu/tests/unit/test_mahavishnu_publisher.py`` and the parallel
 ``tests/unit/test_eventbridge_publisher.py`` in Crackerjack. Same envelope
@@ -13,7 +18,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from oneiric.runtime.events import EventEnvelope
@@ -26,6 +31,7 @@ from akosha.observability.eventbridge_publisher import (
     SOURCE,
     TOPIC_AGGREGATION_COMPLETED,
     TOPIC_PATTERN_DETECTED,
+    EventBridgePublisher,
     _make_envelope,
     publish_aggregation_completed,
     publish_anomaly_detected,
@@ -325,3 +331,131 @@ async def test_event_id_is_valid_uuid4_format() -> None:
     assert isinstance(event_id, str) and event_id
     parsed = uuid.UUID(event_id)
     assert parsed.version == 4, "event_id must be UUID4 (random)"
+
+
+# ---------------------------------------------------------------------------
+# EventBridgePublisher -- the relay from publish(envelope) to bridge.emit(...)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_bridge() -> MagicMock:
+    """A bridge stand-in: the only attribute accessed is ``emit`` (async)."""
+    bridge = MagicMock()
+    bridge.emit = AsyncMock(return_value=None)
+    return bridge
+
+
+@pytest.fixture
+def fake_envelope() -> MagicMock:
+    """An envelope stand-in exposing the three attributes the publisher reads."""
+    env = MagicMock()
+    env.topic = "test_topic"
+    env.payload = {"key": "value", "count": 42}
+    env.headers = {"x-trace-id": "abc-123"}
+    return env
+
+
+@pytest.fixture
+def publisher(fake_bridge: MagicMock) -> EventBridgePublisher:
+    return EventBridgePublisher(fake_bridge)
+
+
+def test_constructor_stores_bridge_reference(
+    publisher: EventBridgePublisher, fake_bridge: MagicMock
+) -> None:
+    """Pin: the publisher must hold the bridge for the publish() lifetime."""
+    assert publisher._bridge is fake_bridge
+
+
+@pytest.mark.asyncio
+async def test_publish_forwards_topic_payload_headers(
+    publisher: EventBridgePublisher,
+    fake_bridge: MagicMock,
+    fake_envelope: MagicMock,
+) -> None:
+    """Three-attribute translation: topic, payload, headers."""
+    await publisher.publish(fake_envelope)
+    fake_bridge.emit.assert_awaited_once_with(
+        "test_topic",
+        {"key": "value", "count": 42},
+        {"x-trace-id": "abc-123"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_propagates_bridge_runtime_error(
+    publisher: EventBridgePublisher,
+    fake_bridge: MagicMock,
+    fake_envelope: MagicMock,
+) -> None:
+    """If ``bridge.emit`` raises, ``publish`` must surface it -- no swallowing."""
+    fake_bridge.emit.side_effect = RuntimeError("bridge down")
+    with pytest.raises(RuntimeError, match="bridge down"):
+        await publisher.publish(fake_envelope)
+
+
+@pytest.mark.asyncio
+async def test_publish_handles_empty_payload_and_headers(
+    publisher: EventBridgePublisher,
+    fake_bridge: MagicMock,
+) -> None:
+    """Empty payload/headers are valid envelopes -- the publisher must not crash."""
+    env = MagicMock()
+    env.topic = "minimal"
+    env.payload = {}
+    env.headers = {}
+
+    await publisher.publish(env)
+    fake_bridge.emit.assert_awaited_once_with("minimal", {}, {})
+
+
+@pytest.mark.asyncio
+async def test_publish_called_twice_invokes_bridge_twice(
+    publisher: EventBridgePublisher,
+    fake_bridge: MagicMock,
+) -> None:
+    """No internal batching/state -- each call is a discrete bridge.emit."""
+    env = MagicMock()
+    env.topic = "x"
+    env.payload = {"n": 1}
+    env.headers = {}
+
+    await publisher.publish(env)
+    await publisher.publish(env)
+    assert fake_bridge.emit.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_publish_with_non_dict_payload(
+    publisher: EventBridgePublisher,
+    fake_bridge: MagicMock,
+) -> None:
+    """Envelopes are typed but payloads can be any structure -- no coercion."""
+    env = MagicMock()
+    env.topic = "binary"
+    env.payload = b"raw bytes"
+    env.headers = {}
+
+    await publisher.publish(env)
+    fake_bridge.emit.assert_awaited_once_with("binary", b"raw bytes", {})
+
+
+def test_publish_calls_emit_with_envelope_fields() -> None:
+    """publish() unpacks the envelope and forwards to bridge.emit()."""
+    bridge = MagicMock()
+    bridge.emit = AsyncMock()
+    publisher = EventBridgePublisher(bridge)
+    envelope = EventEnvelope(
+        topic="pattern.detected",
+        payload={"pattern_id": "p1", "pattern_type": "burst"},
+        headers={"source": "akosha", "event_id": "abc-123"},
+    )
+
+    asyncio.run(publisher.publish(envelope))
+
+    bridge.emit.assert_awaited_once_with(
+        "pattern.detected",
+        {"pattern_id": "p1", "pattern_type": "burst"},
+        {"source": "akosha", "event_id": "abc-123"},
+    )

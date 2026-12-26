@@ -19,8 +19,8 @@ from oneiric.core.resolution import Resolver
 from oneiric.domains.events import EventBridge
 from oneiric.runtime.events import EventEnvelope, EventHandler, HandlerResult
 
-from akosha.observability.eventbridge_adapter import EventBridgePublisher
 from akosha.observability.eventbridge_publisher import (
+    EventBridgePublisher,
     publish_aggregation_completed,
     publish_anomaly_detected,
     publish_insight_generated,

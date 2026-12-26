@@ -18,6 +18,7 @@ Public API
 - :func:`publish_anomaly_detected` -- topic ``anomaly.detected``
 - :func:`publish_insight_generated` -- topic ``insight.generated``
 - :func:`publish_aggregation_completed` -- topic ``aggregation.completed``
+- :class:`EventBridgePublisher` -- the production publisher handle
 
 All four functions never raise under normal failure modes -- they log
 at ERROR (via ``logger.exception``, which attaches a traceback) on
@@ -38,8 +39,18 @@ Note: ``publisher`` is typed ``Any | None`` (NOT ``EventPublisherProtocol``
 from Mahavishnu) because (a) that Protocol lives in the Mahavishnu repo
 and Akosha does not depend on Mahavishnu, and (b) the Protocol is typed
 against a Pydantic envelope, not Oneiric's msgspec envelope. Duck-typing
-is intentional; AsyncMock and the Oneiric EventBridge publisher both
+is intentional; AsyncMock and :class:`EventBridgePublisher` both
 satisfy ``publisher.publish(envelope)``.
+
+The publisher implementation
+----------------------------
+:class:`EventBridgePublisher` is the production implementation of that
+handle: it forwards ``publish(envelope)`` to Oneiric's
+``EventBridge.emit(topic, payload, headers)``. It lives in this module,
+next to the functions that publish through it, because the two halves
+are one contract -- the ``publish_*`` functions need an object with an
+async ``publish(envelope)`` method, and that is exactly what the class
+provides.
 """
 
 from __future__ import annotations
@@ -68,12 +79,39 @@ TOPIC_AGGREGATION_COMPLETED = "aggregation.completed"
 _publisher: Any | None = None
 
 
+class EventBridgePublisher:
+    """Publisher that relays ``publish(envelope)`` to
+    ``EventBridge.emit(topic, payload, headers)``.
+
+    The production implementation of the duck-typed ``publisher`` handle
+    this module publishes through: the ``publish_*`` functions below need
+    an object with an async ``publish(envelope)`` method, and that is
+    exactly what this class provides.
+
+    Args:
+        bridge: An instance of :class:`oneiric.domains.events.EventBridge`
+            (duck-typed; the only attribute accessed is ``emit``).
+    """
+
+    def __init__(self, bridge: Any) -> None:
+        self._bridge = bridge
+
+    async def publish(self, envelope: EventEnvelope) -> None:
+        """Forward ``envelope`` to ``bridge.emit(topic, payload, headers)``."""
+        await self._bridge.emit(
+            envelope.topic,
+            envelope.payload,
+            envelope.headers,
+        )
+
+
 def set_eventbridge_publisher(publisher: Any | None) -> None:
     """Configure the publisher handle used by all ``publish_*`` functions.
 
     Args:
-        publisher: Injected event publisher (typically an Oneiric
-            ``EventBridge`` instance). ``None`` is a no-op (publish
+        publisher: Injected event publisher (typically an
+            :class:`EventBridgePublisher`, or any object with an async
+            ``publish(envelope)`` method). ``None`` is a no-op (publish
             functions will skip transport entirely).
     """
     global _publisher
@@ -252,6 +290,7 @@ __all__ = [
     "TOPIC_ANOMALY_DETECTED",
     "TOPIC_INSIGHT_GENERATED",
     "TOPIC_PATTERN_DETECTED",
+    "EventBridgePublisher",
     "_get_publisher",
     "_make_envelope",
     "publish_aggregation_completed",

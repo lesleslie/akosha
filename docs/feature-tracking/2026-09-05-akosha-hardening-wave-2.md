@@ -58,7 +58,7 @@ files that bring nine previously-zero-coverage modules under test:
    | `akosha/cli/commands/migrate.py` | 21 |
    | `akosha/mcp/tools/fitness_tools.py` | 9 |
    | `akosha/mcp/tools/tool_registry.py` | 12 |
-   | `akosha/observability/eventbridge_adapter.py` | 6 (was 1-test no-op) |
+   | `akosha/observability/eventbridge_publisher.py` | 6 (was 1-test no-op) |
    | Entry points `python -m akosha{,/mcp}` | 4 |
 
 ## Why
@@ -94,7 +94,7 @@ quantization (H3).
 | `tests/unit/cli/commands/test_migrate.py` (new) | 21 | Click group, `data` (dry-run, missing source, empty, populated, confirm), `status` (env/base/project-local), `version`, internal helpers (\_discover_subdirs, \_copy_dir_contents, \_migrate_subdirs, \_resolve_destination), decorator-pinning tests |
 | `tests/unit/mcp/tools/test_fitness_tools.py` (new) | 9 | init_fitness_analyzer, register_fitness_tools, run_fitness_analysis (3 paths), get_fitness_analyzer_status (2 states) |
 | `tests/unit/mcp/tools/test_tool_registry.py` (new) | 12 | ToolCategory enum, FastMCPToolRegistry register/overwrite/copy/sync-rejection, ToolMetadata defaults, ToolRegistration fields |
-| `tests/unit/observability/test_eventbridge_adapter.py` (new) | 6 | constructor stores bridge, publish forwards 3 attrs, RuntimeError propagation, empty payload/headers, multiple publishes, non-dict payload |
+| `tests/unit/test_eventbridge_publisher.py` (extended) | 6 | constructor stores bridge, publish forwards 3 attrs, RuntimeError propagation, empty payload/headers, multiple publishes, non-dict payload |
 | `tests/unit/test_main_entrypoints.py` (new) | 4 | subprocess smoke tests for `python -m akosha` and `python -m akosha.mcp` |
 
 **Net Wave 2: 142 new test cases across 7 new test files +

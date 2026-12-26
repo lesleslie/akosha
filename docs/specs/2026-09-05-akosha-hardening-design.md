@@ -74,7 +74,7 @@ The audit was performed 2026-09-05 with two general-purpose subagents (one for s
   - `akosha/mcp/tools/fitness_tools.py` (121 LOC)
   - `akosha/processing/deduplication.py` (66 LOC)
   - `akosha/mcp/tools/tool_registry.py` (50 LOC)
-  - `akosha/observability/eventbridge_adapter.py` (42 LOC)
+  - `akosha/observability/eventbridge_publisher.py` (42 LOC)
   - `akosha/mcp/__main__.py` (16 LOC)
   - `akosha/__main__.py` (7 LOC)
 - **382 empty no-assert tests** across the test suite, concentrated in `tests/test_security_coverage.py` (132 tests, 18 empty), `tests/test_prometheus_metrics_coverage.py` (74 tests, 38 empty), `tests/test_validation_coverage.py` (72 tests, 35 empty).
@@ -147,7 +147,7 @@ Of the last 100 commits, ~50% are "feature was incomplete when merged" fixes —
 - `tests/unit/mcp/tools/test_fitness_tools.py` (≥6 tests for the MCP-exposed sibling)
 - `tests/unit/processing/test_deduplication.py` (≥8 tests for `MinHashService`)
 - `tests/unit/mcp/tools/test_tool_registry.py` (≥6 tests for class internals)
-- `tests/unit/observability/test_eventbridge_adapter.py` (≥4 tests with real assertions, replacing the existing 1-test no-op)
+- `tests/unit/test_eventbridge_publisher.py` (≥4 tests with real assertions, replacing the existing 1-test no-op)
 - `tests/unit/test_main_entrypoints.py` (smoke tests invoking `python -m akosha` and `python -m akosha.mcp` via subprocess; ≥4 tests)
 
 #### Phase 2 — Integration Contract
@@ -281,7 +281,7 @@ Focus domains (sorted by risk):
 - `tests/unit/mcp/tools/test_fitness_tools.py` (≥6 tests)
 - `tests/unit/processing/test_deduplication.py` (≥8 tests)
 - `tests/unit/mcp/tools/test_tool_registry.py` (≥6 tests)
-- `tests/unit/observability/test_eventbridge_adapter.py` (≥4 tests)
+- `tests/unit/test_eventbridge_publisher.py` (≥4 tests)
 - `tests/unit/storage/test_aging.py::test_quantize_roundtrip_within_eps` (and ≥5 more)
 - `tests/unit/test_test_quality.py::test_no_empty_tests`
 - 382 in-place rewrites of existing empty tests across ~12 test files.

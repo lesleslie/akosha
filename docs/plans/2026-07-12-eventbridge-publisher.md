@@ -4,6 +4,12 @@ ______________________________________________________________________
 
 # Akosha EventBridge Publisher Implementation Plan
 
+> **Note (Plan 6 Phase 5.1, 2026-12-26):** the module this plan created as
+> `akosha/observability/eventbridge_adapter.py` was renamed to
+> `akosha/observability/eventbridge_publisher.py` and folded into the
+> publisher module of Task 3, because "adapter" is reserved for
+> registered Oneiric adapters. The class is still `EventBridgePublisher`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add an Akosha-side publisher that adapts the existing `broadcast_pattern_detected` / `broadcast_anomaly_detected` / `broadcast_insight_generated` / `broadcast_aggregation_completed` WebSocket methods into the canonical Oneiric `EventEnvelope` (msgspec) and emits them through an injected duck-typed publisher, so the Mahavishnu Bodai subscriber (Phase 6A) surfaces `[akosha] pattern.detected/anomaly.detected/insight.generated/aggregation.completed` alongside `[mahavishnu]` and `[crackerjack]`.
@@ -69,14 +75,14 @@ Expected: `0.13.0` or higher. The `create_event_envelope` factory exists in 0.13
 
 ______________________________________________________________________
 
-## Task 1.5: Oneiric EventBridge adapter — `EventBridgePublisher`
+## Task 1.5: Oneiric EventBridge publisher — `EventBridgePublisher`
 
 **Files:**
 
-- Create: `akosha/observability/eventbridge_adapter.py`
-- Test: `tests/unit/test_eventbridge_adapter.py`
+- Create: `akosha/observability/eventbridge_publisher.py`
+- Test: `tests/unit/test_eventbridge_publisher.py`
 
-**Why this task exists (per operational-safety Finding #2):** The publisher functions call `publisher.publish(envelope)`, but Oneiric's `EventBridge` exposes `emit(topic, payload, headers)`. The plan needs an adapter that bridges the two APIs so production wiring has a real publisher to inject.
+**Why this task exists (per operational-safety Finding #2):** The publisher functions call `publisher.publish(envelope)`, but Oneiric's `EventBridge` exposes `emit(topic, payload, headers)`. The plan needs a publisher that bridges the two APIs so production wiring has a real publisher to inject.
 
 **Interfaces:**
 
@@ -86,12 +92,12 @@ ______________________________________________________________________
 
 - [x] **Step 1: Write the failing test**
 
-Write `tests/unit/test_eventbridge_adapter.py`:
+Write `tests/unit/test_eventbridge_publisher.py`:
 
 ```python
-"""Unit tests for ``akosha.observability.eventbridge_adapter``.
+"""Unit tests for ``akosha.observability.eventbridge_publisher``.
 
-The adapter bridges ``publisher.publish(envelope)`` (the API the
+The publisher bridges ``publisher.publish(envelope)`` (the API the
 publisher module expects) and ``EventBridge.emit(topic, payload, headers)``
 (the API Oneiric's EventBridge exposes).
 """
@@ -103,21 +109,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 from oneiric.runtime.events import EventEnvelope
 
-from akosha.observability.eventbridge_adapter import EventBridgePublisher
+from akosha.observability.eventbridge_publisher import EventBridgePublisher
 
 
-def test_adaptor_publish_calls_emit_with_envelope_fields() -> None:
+def test_publish_calls_emit_with_envelope_fields() -> None:
     """publish() unpacks the envelope and forwards to bridge.emit()."""
     bridge = MagicMock()
     bridge.emit = AsyncMock()
-    adapter = EventBridgePublisher(bridge)
+    publisher = EventBridgePublisher(bridge)
     envelope = EventEnvelope(
         topic="pattern.detected",
         payload={"pattern_id": "p1", "pattern_type": "burst"},
         headers={"source": "akosha", "event_id": "abc-123"},
     )
 
-    asyncio.run(adapter.publish(envelope))
+    asyncio.run(publisher.publish(envelope))
 
     bridge.emit.assert_awaited_once_with(
         "pattern.detected",
@@ -126,32 +132,32 @@ def test_adaptor_publish_calls_emit_with_envelope_fields() -> None:
     )
 
 
-def test_adaptor_constructor_stores_bridge() -> None:
+def test_publisher_constructor_stores_bridge() -> None:
     """The bridge reference is stored for later emit() calls."""
     bridge = MagicMock()
-    adapter = EventBridgePublisher(bridge)
-    assert adapter._bridge is bridge
+    publisher = EventBridgePublisher(bridge)
+    assert publisher._bridge is bridge
 ```
 
 - [x] **Step 2: Run the test to verify it fails (RED)**
 
-Run: `cd /Users/les/Projects/akosha && pytest tests/unit/test_eventbridge_adapter.py -v`
-Expected: `ModuleNotFoundError: No module named 'akosha.observability.eventbridge_adapter'`
+Run: `cd /Users/les/Projects/akosha && pytest tests/unit/test_eventbridge_publisher.py -v`
+Expected: `ModuleNotFoundError: No module named 'akosha.observability.eventbridge_publisher'`
 
-- [x] **Step 3: Implement the adapter**
+- [x] **Step 3: Implement the publisher**
 
-Write `akosha/observability/eventbridge_adapter.py`:
+Write `akosha/observability/eventbridge_publisher.py`:
 
 ```python
-"""Oneiric EventBridge adapter — bridges ``publisher.publish(envelope)`` to ``bridge.emit(...)``.
+"""Oneiric EventBridge publisher — bridges ``publisher.publish(envelope)`` to ``bridge.emit(...)``.
 
 The :mod:`akosha.observability.eventbridge_publisher` module expects an
 injected ``publisher`` with an async ``publish(envelope)`` method.
 Oneiric's :class:`oneiric.domains.events.EventBridge` exposes an
-``emit(topic, payload, headers)`` method, not ``publish``. This adapter
+``emit(topic, payload, headers)`` method, not ``publish``. This publisher
 translates between the two.
 
-Per the operational-safety review (Finding #2): this adapter is the
+Per the operational-safety review (Finding #2): this publisher is the
 production injection point. Without it, the publisher module would
 have no production-compatible publisher to wire into.
 """
@@ -164,7 +170,7 @@ from oneiric.runtime.events import EventEnvelope
 
 
 class EventBridgePublisher:
-    """Adapter from ``publish(envelope)`` to ``EventBridge.emit(topic, payload, headers)``.
+    """Publisher from ``publish(envelope)`` to ``EventBridge.emit(topic, payload, headers)``.
 
     Args:
         bridge: An instance of :class:`oneiric.domains.events.EventBridge`
@@ -188,20 +194,20 @@ __all__ = ["EventBridgePublisher"]
 
 - [x] **Step 4: Run the test to verify it passes (GREEN)**
 
-Run: `cd /Users/les/Projects/akosha && pytest tests/unit/test_eventbridge_adapter.py -v`
+Run: `cd /Users/les/Projects/akosha && pytest tests/unit/test_eventbridge_publisher.py -v`
 Expected: All 2 tests pass.
 
 - [x] **Step 5: Verify ruff is clean**
 
-Run: `cd /Users/les/Projects/akosha && ruff check akosha/observability/eventbridge_adapter.py tests/unit/test_eventbridge_adapter.py`
+Run: `cd /Users/les/Projects/akosha && ruff check akosha/observability/eventbridge_publisher.py tests/unit/test_eventbridge_publisher.py`
 Expected: `All checks passed!`
 
 - [x] **Step 6: Commit**
 
 ```bash
 cd /Users/les/Projects/akosha
-git add akosha/observability/eventbridge_adapter.py tests/unit/test_eventbridge_adapter.py
-git commit -m "feat(eventbridge): add EventBridgePublisher adapter
+git add akosha/observability/eventbridge_publisher.py tests/unit/test_eventbridge_publisher.py
+git commit -m "feat(eventbridge): add EventBridgePublisher
 
 Bridges publisher.publish(envelope) (publisher module's expected API)
 to EventBridge.emit(topic, payload, headers) (Oneiric's actual API).
@@ -1762,7 +1768,7 @@ ______________________________________________________________________
 
 - **Triggered from:** `AkoshaWebSocketServer.broadcast_pattern_detected / broadcast_anomaly_detected / broadcast_insight_generated / broadcast_aggregation_completed` (Task 6) AND `publish_to_eventbridge` MCP tool (Task 7).
 - **Returns to / updates:** None directly. Envelopes flow into Oneiric EventBridge → Mahavishnu Bodai subscriber → `~/.mahavishnu/bodai-event-queue.json` → Claude Code `/bodai-status` and PostToolUse hook.
-- **Demonstrable by:** Run `pytest tests/unit/test_eventbridge_publisher.py tests/unit/test_eventbridge_adapter.py tests/unit/test_akosha_config.py tests/integration/test_eventbridge_e2e.py -v` from Akosha; all 35 tests pass (2 adapter + 25 publisher unit + 3 config env binding + 5 integration). Plus a manual smoke test invoking `publish_pattern_detected` from a Python REPL.
+- **Demonstrable by:** Run `pytest tests/unit/test_eventbridge_publisher.py tests/unit/test_akosha_config.py tests/integration/test_eventbridge_e2e.py -v` from Akosha; all 35 tests pass (27 publisher unit + 3 config env binding + 5 integration). Plus a manual smoke test invoking `publish_pattern_detected` from a Python REPL.
 - **Rollback signal:** None — the publisher is non-destructive. Disable by NOT calling `set_eventbridge_publisher()` at app startup (the default state), or by setting `eventbridge.enabled=false` in `settings/akosha.yaml` (the YAML toggle is checked by future wiring, not by this plan).
 - **Observability added:** `akosha.publisher` logger emits WARNING-or-higher records on publish failure (test introspection via `caplog`).
 

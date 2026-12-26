@@ -26,8 +26,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from akosha.observability.eventbridge_adapter import EventBridgePublisher
-from akosha.observability.eventbridge_publisher import set_eventbridge_publisher
+from akosha.observability.eventbridge_publisher import (
+    EventBridgePublisher,
+    set_eventbridge_publisher,
+)
 
 if TYPE_CHECKING:
     from akosha.config import AkoshaConfig
