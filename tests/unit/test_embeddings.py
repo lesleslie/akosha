@@ -168,7 +168,7 @@ class TestEmbeddingService:
         # ``random.Random.gauss``. Patch the seed-derived RNG to emit
         # all zeros so the test exercises the L2-normalize "skip if
         # norm == 0" branch.
-        from oneiric.adapters.observability import embeddings as _oneiric_emb
+        from oneiric.observability import embeddings as _oneiric_emb
 
         monkeypatch.setattr(
             _oneiric_emb.np.random,

@@ -27,8 +27,8 @@ changes across the Bodai ecosystem.
 from __future__ import annotations
 
 import numpy as np
-from oneiric.adapters.observability.embedding_settings import EmbeddingSettings
-from oneiric.adapters.observability.embeddings import EmbeddingService as _OneiricEmbeddingService
+from oneiric.observability.embedding_settings import EmbeddingSettings
+from oneiric.observability.embeddings import EmbeddingService as _OneiricEmbeddingService
 
 __all__ = [
     "EmbeddingService",

@@ -28,8 +28,8 @@ Resolution order for the dimension:
    width.
 
 The model name and space id come from Oneiric's fleet embedding-space contract
-(``oneiric.adapters.observability.embedding_contract``, re-exported from
-``oneiric.adapters.observability.embeddings``) when that release exports them;
+(``oneiric.observability.embedding_contract``, re-exported from
+``oneiric.observability.embeddings``) when that release exports them;
 otherwise Akosha carries the same constants as a fallback so its schema and
 Oneiric's target agree.
 """
@@ -67,13 +67,13 @@ def _load_oneiric_embedding_module() -> ModuleType | None:
     """Return Oneiric's embedding contract module, or ``None`` if absent.
 
     Oneiric main exposes the constants from
-    ``oneiric.adapters.observability.embedding_contract`` and re-exports them
-    on ``oneiric.adapters.observability.embeddings``. Try the contract module
+    ``oneiric.observability.embedding_contract`` and re-exports them
+    on ``oneiric.observability.embeddings``. Try the contract module
     first so a consumer never depends on the re-export order.
     """
     for module_name in (
-        "oneiric.adapters.observability.embedding_contract",
-        "oneiric.adapters.observability.embeddings",
+        "oneiric.observability.embedding_contract",
+        "oneiric.observability.embeddings",
     ):
         try:
             return import_module(module_name)
@@ -86,7 +86,7 @@ def _adopt_fleet_embedding_dim(oneiric_embeddings: object | None = None) -> int:
     """Return the fleet embedding width, preferring Oneiric's declaration.
 
     Oneiric's Phase 0 contract exposes ``FLEET_EMBEDDING_DIM`` on
-    ``oneiric.adapters.observability.embeddings`` (re-exported from
+    ``oneiric.observability.embeddings`` (re-exported from
     ``embedding_contract``). Until the release that carries it is pinned here,
     fall back to the same 1024 constant so Akosha's schema and Oneiric's target
     agree.
