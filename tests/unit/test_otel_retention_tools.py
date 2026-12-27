@@ -77,9 +77,7 @@ def _insert_expired_row(receiver: OTLPReceiver) -> None:
 
 
 def _row_count(receiver: OTLPReceiver) -> int:
-    row = receiver._hot_store.conn.execute(
-        "SELECT COUNT(*) FROM spans_substrate"
-    ).fetchone()
+    row = receiver._hot_store.conn.execute("SELECT COUNT(*) FROM spans_substrate").fetchone()
     return int(row[0])
 
 
@@ -99,7 +97,7 @@ class TestRegistration:
         """
         from akosha.mcp.tools.profiles import REGISTRATION_TOOLS
 
-        assert "akosha_force_retention_sweep" in REGISTRATION_TOOLS["register_otel_span_tools"]
+        assert "akosha_force_retention_sweep" in REGISTRATION_TOOLS["register_otel_retention_tools"]
 
 
 class TestTheToolSignals:

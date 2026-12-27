@@ -219,7 +219,7 @@ async def register_otel_query_group(app: FastMCP) -> None:
 
 
 def register_otel_span_group(app: FastMCP) -> None:
-    """Register the ``spans_substrate`` browse tools (read-path R-2).
+    """Register the ``spans_substrate`` read tools (R-2, R-3, metrics).
 
     Unlike ``register_otel_query_group`` this does NOT call
     ``_try_create_hot_store``. That helper falls back to *constructing* a
@@ -232,21 +232,23 @@ def register_otel_span_group(app: FastMCP) -> None:
     the shared one per call and returns ``[]`` when there is none, so the
     group registers cleanly at every profile tier and in lite mode.
     """
-    from akosha.mcp.tools.otel_retention_tools import register_otel_retention_tools
     from akosha.mcp.tools.otel_span_tools import register_otel_span_tools
 
     register_otel_span_tools(app)
-    # The retention trigger is the substrate's one mutating operation: it
-    # asks the receiver's sweep loop to run a cycle now, and that cycle
-    # DELETEs rows older than the retention horizon from `spans_substrate`
-    # (plus the 24h canary and `_dlq_rows` sweeps). This is the operator
-    # interface the operator selected -- the sweep is otherwise reachable
-    # only by waiting out the interval (6h by default).
-    #
-    # The tool SIGNALS; it never deletes. The loop owns the single DuckDB
-    # connection and performs the DELETE, so a caller cannot race it.
+    logger.info("Registered spans_substrate read tools")
+
+
+def register_otel_retention_group(app: FastMCP) -> None:
+    """Register the substrate retention sweep trigger (mutating, FULL only).
+
+    The tool SIGNALS the receiver's sweep loop; it never deletes. The loop
+    owns the single DuckDB connection and performs the DELETE, so a caller
+    cannot race it.
+    """
+    from akosha.mcp.tools.otel_retention_tools import register_otel_retention_tools
+
     register_otel_retention_tools(app)
-    logger.info("Registered spans_substrate browse tools")
+    logger.info("Registered spans_substrate retention tools")
 
 
 def register_fitness_group(app: FastMCP) -> None:
@@ -465,6 +467,7 @@ __all__ = [
     "register_fitness_group",
     "register_health_akosha_group",
     "register_otel_query_group",
+    "register_otel_retention_group",
     "register_otel_span_group",
     "register_pycharm_group",
     "register_session_buddy_group",

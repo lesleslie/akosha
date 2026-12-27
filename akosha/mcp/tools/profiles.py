@@ -34,6 +34,7 @@ STANDARD_REGISTRATIONS: list[str] = [
     *MINIMAL_REGISTRATIONS,
     "register_akosha_tools",
     "register_skill_tools",
+    "register_otel_span_tools",
 ]
 
 FULL_REGISTRATIONS: list[str] = [
@@ -41,7 +42,7 @@ FULL_REGISTRATIONS: list[str] = [
     "register_session_buddy_tools",
     "register_pycharm_tools",
     "register_otel_query_tools",
-    "register_otel_span_tools",
+    "register_otel_retention_tools",
     "register_fitness_tools",
     "register_eventbridge_tools",
     # Phase 1 cross-repo capability search
@@ -64,9 +65,11 @@ REGISTRATION_DESCRIPTIONS: dict[str, str] = {
     "register_otel_query_tools": "OTel trace queries by system_id and attribute filters (Bodai feedback loop)",
     "register_otel_span_tools": (
         "OTel substrate read path: keyset-paginated span search (R-2), "
-        "per-pair health aggregate (R-3), and metrics_substrate point search; "
-        "plus the retention sweep trigger, the one mutating operation on the "
-        "substrate. Sibling query_local_traces reads the legacy trace table"
+        "per-pair health aggregate (R-3), and metrics_substrate point search"
+    ),
+    "register_otel_retention_tools": (
+        "Retention sweep trigger, the one mutating operation on the spans "
+        "substrate; kept at FULL so STANDARD stays read-only"
     ),
     "register_fitness_tools": "Fitness analysis for Bodai routing feedback loop (failure rate, p99 latency per task class)",
     "register_eventbridge_tools": "EventBridge publisher: emit Akosha analytics events to the unified Bodai queue",
@@ -117,8 +120,8 @@ REGISTRATION_TOOLS: dict[str, list[str]] = {
         "akosha_search_spans",
         "akosha_spans_summary",
         "akosha_search_metrics",
-        "akosha_force_retention_sweep",
     ],
+    "register_otel_retention_tools": ["akosha_force_retention_sweep"],
     "register_fitness_tools": [
         "akosha_run_fitness_analysis",
         "akosha_get_fitness_analyzer_status",
@@ -166,6 +169,7 @@ def _build_registration_map() -> dict[str, Callable[[FastMCP], Awaitable[None] |
         register_fitness_group,
         register_health_akosha_group,
         register_otel_query_group,
+        register_otel_retention_group,
         register_otel_span_group,
         register_pycharm_group,
         register_session_buddy_group,
@@ -179,6 +183,7 @@ def _build_registration_map() -> dict[str, Callable[[FastMCP], Awaitable[None] |
         "register_pycharm_tools": register_pycharm_group,
         "register_otel_query_tools": register_otel_query_group,
         "register_otel_span_tools": register_otel_span_group,
+        "register_otel_retention_tools": register_otel_retention_group,
         "register_fitness_tools": register_fitness_group,
         "register_eventbridge_tools": register_eventbridge_group,
         "register_cross_repo_tools": register_cross_repo_group,

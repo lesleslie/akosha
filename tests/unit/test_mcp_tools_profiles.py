@@ -155,3 +155,15 @@ def test_readme_tool_count_matches_full_registrations() -> None:
         f"checking that the FULL profile claim matches the registration"
         f"map (currently {expected_count} tools)."
     )
+
+
+def test_span_read_tools_are_standard_and_retention_stays_full() -> None:
+    """STANDARD exposes span reads; the mutating retention sweep stays FULL."""
+    from akosha.mcp.tools.profiles import (
+        FULL_REGISTRATIONS,
+        STANDARD_REGISTRATIONS,
+    )
+
+    assert "register_otel_span_tools" in STANDARD_REGISTRATIONS
+    assert "register_otel_retention_tools" not in STANDARD_REGISTRATIONS
+    assert "register_otel_retention_tools" in FULL_REGISTRATIONS

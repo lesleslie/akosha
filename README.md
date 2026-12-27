@@ -383,9 +383,10 @@ akosha start --host 0.0.0.0 --port 8682
 Akosha exposes its tools via the `AKOSHA_TOOL_PROFILE` environment variable.
 The list below is the **FULL profile** (35 tools), which is the default.
 Profiles: **MINIMAL** (9 tools, health plus published-agent and ecosystem-skill
-discovery) → **STANDARD** (19 tools, adds core memory aggregation and the
-signed skill catalog) → **FULL** (35 tools, adds Session-Buddy, PyCharm, OTel,
-fitness, EventBridge, and cross-repo integrations).
+discovery) → **STANDARD** (22 tools, adds core memory aggregation, the
+signed skill catalog, and OTel span-read tools) → **FULL** (35 tools, adds
+Session-Buddy, PyCharm, OTel query/retention, fitness, EventBridge, and
+cross-repo integrations).
 
 Source of truth: [`akosha/mcp/tools/profiles.py`](akosha/mcp/tools/profiles.py),
 `REGISTRATION_TOOLS`.
