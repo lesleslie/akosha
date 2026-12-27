@@ -8,8 +8,8 @@ contract under test is:
    ``akosha_list_agents`` body returns (per entry:
    ``AgentMetadata.model_dump(mode="json")``).
 2. Neither ``runtime_facts.py`` nor ``oneiric_runtime.py`` import
-   ``oneiric`` directly — the boot push is a pure HTTP/JSON-RPC POST
-   via :mod:`httpx`.
+   ``oneiric`` directly — the boot push goes over the public MCP
+   surface through mcp-common's ``CommonMCPClient``.
 
 Per the test-dir-shadows-site-package convention (``akosha.mcp``
 already exists as a real package), this test module does NOT add an
@@ -32,8 +32,9 @@ ONEIRIC_RUNTIME_PATH = REPO_ROOT / "akosha" / "mcp" / "oneiric_runtime.py"
 AGENTS_TOOLS_PATH = REPO_ROOT / "akosha" / "mcp" / "tools" / "agents_tools.py"
 SERVER_PATH = REPO_ROOT / "akosha" / "mcp" / "server.py"
 
-# Files that MUST stay free of direct oneiric imports. Boot push is
-# pure httpx; cross-component imports would break Phase 3 isolation.
+# Files that MUST stay free of direct oneiric imports. The boot push
+# uses mcp-common's CommonMCPClient over the public MCP surface;
+# cross-component imports would break Phase 3 isolation.
 NO_ONEIRIC_FILES = (RUNTIME_FACTS_PATH, ONEIRIC_RUNTIME_PATH, SERVER_PATH)
 
 
@@ -88,8 +89,9 @@ def test_akosha_runtime_facts_preserves_wire_shape() -> None:
 def test_akosha_no_oneiric_imports() -> None:
     """None of the Phase 3 files import oneiric directly.
 
-    The boot push contract is: pure HTTP/JSON-RPC via :mod:`httpx`.
-    A direct ``import oneiric`` or ``from oneiric import ...`` would
+    The boot push contract is: the public MCP surface via mcp-common's
+    ``CommonMCPClient``. A direct ``import oneiric`` or
+    ``from oneiric import ...`` would
     re-couple Akosha to Oneiric at the Python level (the very thing
     the Oneiric MCP server is designed to decouple).
     """
@@ -131,6 +133,6 @@ def test_akosha_runtime_facts_survives_broken_catalog_entry(
         result = RuntimeFactsBuilder(mock_app).build_all()
 
     assert not result, "broken entries must be skipped, not raised"
-    assert any("akosha_list_agents: failed to build metadata" in rec.message for rec in caplog.records), (
-        "expected an error log per broken entry"
-    )
+    assert any(
+        "akosha_list_agents: failed to build metadata" in rec.message for rec in caplog.records
+    ), "expected an error log per broken entry"

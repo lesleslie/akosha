@@ -58,7 +58,12 @@ dependencies = [
     # from `akosha.skills_signer` (REQ-HOSTINT-003).
     # 0.39.0 ships `mcp_common.instruction_drift`, consumed by
     # `scripts/audit_instruction_drift.py`.
-    "mcp-common>=0.39.0",
+    # 0.40.0 is the first release carrying the local-token store
+    # (`mcp_common.auth.local_token.resolve_service_token`) and the
+    # `tool_result_payload` / loopback-guard / per-call-timeout behaviour of
+    # `CommonMCPClient`, which `akosha/mcp/oneiric_runtime.py` needs for the
+    # authenticated Oneiric runtime push.
+    "mcp-common>=0.40.0",
 ]
 
 [project.scripts]
