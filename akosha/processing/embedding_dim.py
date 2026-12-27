@@ -41,6 +41,10 @@ from dataclasses import dataclass
 from importlib import import_module
 from typing import TYPE_CHECKING
 
+from oneiric.observability.embedding_contract import (
+    FLEET_EMBEDDING_MODEL as _FLEET_EMBEDDING_MODEL_FALLBACK,
+)
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -51,10 +55,6 @@ logger = logging.getLogger(__name__)
 #: a fallback so the fleet path never has to guess from a backend name.
 _FLEET_EMBEDDING_DIM_FALLBACK: int = 1024
 
-#: Fleet model contract fallback, matching Oneiric's
-#: ``FLEET_EMBEDDING_MODEL`` (``text-embedding-3-large``, Matryoshka-truncated
-#: to the fleet width).
-_FLEET_EMBEDDING_MODEL_FALLBACK: str = "text-embedding-3-large"
 
 #: Historical width returned only when an explicit, unprobed legacy
 #: ``EmbeddingService`` is passed (``backend_name() == "uninitialized"``).
