@@ -1,226 +1,221 @@
-"""Tests for embedding service."""
+"""Tests for Akosha's embedding shim and cloud-first Oneiric wiring."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
+from oneiric.core.lifecycle import LifecycleError
 
 import akosha.processing.embeddings as embeddings_module
-from akosha.processing.embeddings import EmbeddingService, get_embedding_service
+from akosha.processing.embeddings import (
+    EmbeddingService,
+    EmbeddingSettings,
+    get_embedding_service,
+)
+
+
+def _patch_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    service: EmbeddingService,
+    *,
+    backend: str = "openai_direct",
+    ok: bool = True,
+) -> None:
+    async def probe() -> bool:
+        return ok
+
+    monkeypatch.setattr(service, "_probe_order", lambda: ((backend, probe),))
+
+
+class TestEmbeddingSettingsWiring:
+    """Default settings enable Oneiric's cloud first leg from fleet secrets."""
+
+    def test_default_settings_use_openai_env_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-env")
+        monkeypatch.delenv("ONEIRIC__EMBEDDINGS__OPENAI_API_KEY", raising=False)
+        monkeypatch.setattr(embeddings_module, "_load_operator_secrets", lambda: {})
+
+        service = EmbeddingService()
+
+        assert service._settings.openai_api_key == "sk-test-env"
+
+    def test_oneiric_env_override_wins_over_openai_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-env")
+        monkeypatch.setenv("ONEIRIC__EMBEDDINGS__OPENAI_API_KEY", "sk-oneiric")
+
+        service = EmbeddingService()
+
+        assert service._settings.openai_api_key == "sk-oneiric"
+
+    def test_default_settings_fall_back_to_secrets_store(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("ONEIRIC__EMBEDDINGS__OPENAI_API_KEY", raising=False)
+        monkeypatch.setattr(
+            embeddings_module,
+            "_load_operator_secrets",
+            lambda: {"OPENAI_API_KEY": "sk-store"},
+        )
+
+        service = EmbeddingService()
+
+        assert service._settings.openai_api_key == "sk-store"
 
 
 class TestEmbeddingService:
-    """Test suite for EmbeddingService (mock-only)."""
+    """Tests for the Akosha embedding shim."""
 
     @pytest.fixture
     def service(self) -> EmbeddingService:
-        """Create fresh embedding service for each test."""
-        return EmbeddingService()
+        return EmbeddingService(settings=EmbeddingSettings())
 
-    @pytest.mark.asyncio
-    async def test_initialization(self, service: EmbeddingService) -> None:
-        """Test service initialization.
+    async def test_initialization_selects_backend(
+        self,
+        service: EmbeddingService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _patch_probe(monkeypatch, service)
 
-        After the oneiric delegation migration, ``is_available()`` is
-        finally honest: it returns True when a real backend (llama.cpp,
-        MiniMax, model2vec) probed successfully. The old "always False
-        because mock-only" assertion is gone.
-        """
         assert not service._initialized
-        # Before initialize(), the service has no opinion on availability.
         assert service.backend_name() == "uninitialized"
 
         await service.initialize()
 
         assert service._initialized
-        # ``is_available()`` now reflects whether a real backend was
-        # reached; the old test's "always False" assertion is removed.
-        assert service.backend_name() in {
-            "llama_cpp",
-            "minimax",
-            "model2vec",
-            "mock",
-        }
+        assert service.is_available()
+        assert service.backend_name() == "openai_direct"
 
-    @pytest.mark.asyncio
+    async def test_initialization_fails_without_backend(
+        self,
+        service: EmbeddingService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _patch_probe(monkeypatch, service, ok=False)
+
+        with pytest.raises(LifecycleError):
+            await service.initialize()
+
+        assert not service._initialized
+
     async def test_singleton(self) -> None:
-        """Test singleton pattern."""
         svc1 = get_embedding_service()
         svc2 = get_embedding_service()
 
         assert svc1 is svc2
 
-    @pytest.mark.asyncio
-    async def test_generate_embedding_returns_mock_vector(self, service: EmbeddingService) -> None:
-        """Test mock embedding generation."""
+    async def test_generate_embedding_delegates_to_encode(
+        self,
+        service: EmbeddingService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         service._initialized = True
+        expected = np.array([1.0, 0.0, 0.0], dtype=np.float32)
 
-        text = "test conversation about Python development"
-        embedding = await service.generate_embedding(text)
+        async def fake_encode(_text: str) -> np.ndarray:
+            return expected
 
-        assert isinstance(embedding, np.ndarray)
-        assert embedding.shape == (384,)
-        assert embedding.dtype == np.float32
+        monkeypatch.setattr(service, "encode", fake_encode)
 
-        # Check normalized (L2 norm should be ~1.0)
-        norm = np.linalg.norm(embedding)
-        assert abs(norm - 1.0) < 0.01
+        embedding = await service.generate_embedding("test text")
 
-    @pytest.mark.asyncio
-    async def test_fallback_deterministic(self, service: EmbeddingService) -> None:
-        """Test that mock embeddings are deterministic."""
+        np.testing.assert_array_equal(embedding, expected)
+
+    async def test_batch_embeddings_delegate_to_encode_batch(
+        self,
+        service: EmbeddingService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         service._initialized = True
-
-        text = "deterministic test"
-        emb1 = await service.generate_embedding(text)
-        emb2 = await service.generate_embedding(text)
-
-        # Same text should produce same embedding
-        np.testing.assert_array_almost_equal(emb1, emb2)
-
-    @pytest.mark.asyncio
-    async def test_fallback_different_texts(self, service: EmbeddingService) -> None:
-        """Test that different texts produce different mock embeddings."""
-        service._initialized = True
-
-        emb1 = await service.generate_embedding("text one")
-        emb2 = await service.generate_embedding("text two")
-
-        # Different texts should produce different embeddings
-        assert not np.allclose(emb1, emb2)
-
-    @pytest.mark.asyncio
-    async def test_batch_embeddings(self, service: EmbeddingService) -> None:
-        """Test batch embedding generation."""
-        service._initialized = True
-
-        texts = [
-            "first conversation",
-            "second conversation",
-            "third conversation",
+        expected = [
+            np.ones(4, dtype=np.float32),
+            np.zeros(4, dtype=np.float32),
         ]
 
-        embeddings = await service.generate_batch_embeddings(texts)
+        async def fake_encode_batch(_texts: list[str]) -> list[np.ndarray]:
+            return expected
 
-        assert len(embeddings) == 3
-        for emb in embeddings:
-            assert isinstance(emb, np.ndarray)
-            assert emb.shape == (384,)
-            assert emb.dtype == np.float32
+        monkeypatch.setattr(service, "encode_batch", fake_encode_batch)
 
-    @pytest.mark.asyncio
+        embeddings = await service.generate_batch_embeddings(["first", "second"])
+
+        assert len(embeddings) == 2
+        np.testing.assert_array_equal(embeddings[0], expected[0])
+        np.testing.assert_array_equal(embeddings[1], expected[1])
+
     async def test_batch_embeddings_empty(self, service: EmbeddingService) -> None:
-        """Test batch embedding with empty list."""
         service._initialized = True
 
-        embeddings = await service.generate_batch_embeddings([])
+        assert await service.generate_batch_embeddings([]) == []
 
-        assert embeddings == []
-
-    @pytest.mark.asyncio
-    async def test_initialize_returns_early_when_already_initialized(self) -> None:
-        """Repeated initialize calls should be cheap no-ops."""
-        service = EmbeddingService()
-        await service.initialize()
-        first_backend = service.backend_name()
-        first_dim = service.dimension()
-
-        await service.initialize()
-
-        # Backend + dimension must be stable across repeated init.
-        assert service.backend_name() == first_backend
-        assert service.dimension() == first_dim
-
-    @pytest.mark.asyncio
-    async def test_generate_methods_auto_initialize_when_needed(
-        self, monkeypatch: pytest.MonkeyPatch
+    async def test_initialize_returns_early_when_already_initialized(
+        self,
+        service: EmbeddingService,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The public methods should lazily initialize an unprepared service.
+        calls = 0
 
-        After the migration to oneiric, the lazy-init path is exercised
-        by ``akosha_generate_embedding`` itself — if the chain hasn't been
-        awaited, the first encode triggers ``initialize``.
-        """
-        service = EmbeddingService()
-        assert not service._initialized
+        async def probe() -> bool:
+            nonlocal calls
+            calls += 1
+            return True
 
-        # Patch encode to return a known vector (skip the chain).
-        async def fake_encode(text: str) -> np.ndarray:
-            return np.ones(384, dtype=np.float32)
+        monkeypatch.setattr(
+            service, "_probe_order", lambda: (("openai_direct", probe),)
+        )
+
+        await service.initialize()
+        await service.initialize()
+
+        assert calls == 1
+        assert service.backend_name() == "openai_direct"
+
+    async def test_generate_methods_auto_initialize_when_needed(
+        self,
+        service: EmbeddingService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _patch_probe(monkeypatch, service)
+        expected = np.ones(4, dtype=np.float32)
+
+        async def fake_encode(_text: str) -> np.ndarray:
+            return expected
 
         monkeypatch.setattr(service, "encode", fake_encode)
 
         embedding = await service.generate_embedding("lazy-init")
 
-        # Auto-initialization should have happened on first encode.
         assert service._initialized
-        assert embedding.shape == (384,)
+        np.testing.assert_array_equal(embedding, expected)
 
-    @pytest.mark.asyncio
-    async def test_fallback_embedding_zero_norm_stays_zero(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The mock fallback's zero-vector path stays zero (no NaN/Inf)."""
-        service = EmbeddingService()
-        service._initialized = True
-
-        # The new fallback uses ``np.random.default_rng`` instead of
-        # ``random.Random.gauss``. Patch the seed-derived RNG to emit
-        # all zeros so the test exercises the L2-normalize "skip if
-        # norm == 0" branch.
-        from oneiric.observability import embeddings as _oneiric_emb
-
-        monkeypatch.setattr(
-            _oneiric_emb.np.random,
-            "default_rng",
-            lambda _seed: type("R", (), {"standard_normal": lambda self, n: np.zeros(n)})(),
-        )
-
-        embedding = service._generate_fallback_embedding("zero-vector")
-
-        assert isinstance(embedding, np.ndarray)
-        assert embedding.shape == (384,)
-        assert np.count_nonzero(embedding) == 0
-        assert np.all(np.isfinite(embedding))
-
-    @pytest.mark.asyncio
     async def test_compute_similarity(self, service: EmbeddingService) -> None:
-        """Test similarity computation."""
         emb1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
         emb2 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
         emb3 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
 
-        # Identical vectors
-        sim_12 = await service.compute_similarity(emb1, emb2)
-        assert abs(sim_12 - 1.0) < 0.01
+        assert abs(await service.compute_similarity(emb1, emb2) - 1.0) < 0.01
+        assert abs(await service.compute_similarity(emb1, emb3) - 0.0) < 0.01
 
-        # Orthogonal vectors
-        sim_13 = await service.compute_similarity(emb1, emb3)
-        assert abs(sim_13 - 0.0) < 0.01
-
-    @pytest.mark.asyncio
     async def test_rank_by_similarity(self, service: EmbeddingService) -> None:
-        """Test ranking candidates by similarity."""
         query = np.array([1.0, 0.0], dtype=np.float32)
-
         candidates = [
-            np.array([0.9, 0.1], dtype=np.float32),  # Most similar
-            np.array([0.1, 0.9], dtype=np.float32),  # Least similar
-            np.array([0.7, 0.3], dtype=np.float32),  # Medium similarity
+            np.array([0.9, 0.1], dtype=np.float32),
+            np.array([0.1, 0.9], dtype=np.float32),
+            np.array([0.7, 0.3], dtype=np.float32),
         ]
 
         results = await service.rank_by_similarity(query, candidates, limit=2)
 
         assert len(results) == 2
-        # Most similar should be first
         assert results[0][0] == 0
+        assert results[1][0] == 2
         assert results[0][1] > results[1][1]
 
-    @pytest.mark.asyncio
     async def test_rank_by_similarity_empty(self, service: EmbeddingService) -> None:
-        """Test ranking with empty candidates."""
         query = np.array([1.0, 0.0], dtype=np.float32)
 
-        results = await service.rank_by_similarity(query, [])
-
-        assert results == []
+        assert await service.rank_by_similarity(query, []) == []

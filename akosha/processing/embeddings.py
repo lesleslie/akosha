@@ -26,6 +26,8 @@ changes across the Bodai ecosystem.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 from oneiric.observability.embedding_settings import EmbeddingSettings
 from oneiric.observability.embeddings import EmbeddingService as _OneiricEmbeddingService
@@ -35,6 +37,42 @@ __all__ = [
     "EmbeddingSettings",
     "get_embedding_service",
 ]
+
+
+def _load_operator_secrets() -> dict[str, str]:
+    """Read operator secrets for launchd-spawned processes with no shell env."""
+    try:
+        from mcp_common.server.launcher import load_secrets
+    except ImportError:
+        return {}
+    return load_secrets()
+
+
+def _resolve_embedding_secret(name: str) -> str | None:
+    """Resolve an embedding credential from the environment then secrets.env."""
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    value = _load_operator_secrets().get(name, "").strip()
+    return value or None
+
+
+def _default_embedding_settings() -> EmbeddingSettings:
+    """Build settings for Oneiric's cloud-first embedding fallback chain.
+
+    ``ONEIRIC__EMBEDDINGS__*`` wins when present. When no prefixed OpenAI
+    key is set, the fleet's conventional ``OPENAI_API_KEY`` (environment or
+    ``~/.config/secrets.env``) enables the ``openai_direct`` leg while the
+    remaining probes stay in place as Oneiric's fallback chain.
+    """
+    settings = EmbeddingSettings.from_env()
+    if settings.openai_enabled and not settings.openai_api_key:
+        openai_key = _resolve_embedding_secret("OPENAI_API_KEY")
+        if openai_key:
+            settings = settings.model_copy(
+                update={"openai_api_key": openai_key},
+            )
+    return settings
 
 
 # ---------------------------------------------------------------------------
@@ -62,7 +100,8 @@ class EmbeddingService(_OneiricEmbeddingService):
         settings: EmbeddingSettings | None = None,
         model_name: str | None = None,
     ) -> None:
-        super().__init__(settings=settings, model_name=model_name)
+        resolved_settings = settings or _default_embedding_settings()
+        super().__init__(settings=resolved_settings, model_name=model_name)
         # Legacy attribute: callers used to check this to know whether
         # ``initialize`` had been awaited. Now it reflects whether
         # ``initialize`` has actually completed (i.e. the chain has
@@ -70,7 +109,9 @@ class EmbeddingService(_OneiricEmbeddingService):
         self._initialized: bool = False
 
     async def initialize(self) -> None:
-        """Probe the backend chain and mark the service initialized."""
+        """Probe the backend chain once and mark the service initialized."""
+        if self._initialized:
+            return
         await super().initialize()
         self._initialized = True
 
@@ -80,37 +121,22 @@ class EmbeddingService(_OneiricEmbeddingService):
         self,
         text: str,
     ) -> np.ndarray:
-        """Legacy akosha alias for ``encode``.
-
-        Returns the embedding vector for a single text. Falls back to
-        a deterministic mock when the chain produced no real backend.
-        """
+        """Legacy akosha alias for ``encode`` after backend initialization."""
         if not self._initialized:
             await self.initialize()
-        try:
-            return await self.encode(text)
-        except RuntimeError, OSError, ValueError:
-            return self._generate_fallback_embedding(text)
+        return await self.encode(text)
 
     async def generate_batch_embeddings(
         self,
         texts: list[str],
         batch_size: int = 32,  # noqa: ARG002 - retained for API compatibility
     ) -> list[np.ndarray]:
-        """Legacy akosha alias for ``encode_batch``.
-
-        ``batch_size`` is retained for API compatibility; the hybrid
-        chain doesn't exploit batching (the model2vec backend calls
-        ``model.encode`` which is already batched).
-        """
+        """Legacy akosha alias for ``encode_batch`` after initialization."""
         if not self._initialized:
             await self.initialize()
         if not texts:
             return []
-        try:
-            return await self.encode_batch(texts)
-        except RuntimeError, OSError, ValueError:
-            return [self._generate_fallback_embedding(t) for t in texts]
+        return await self.encode_batch(texts)
 
     async def compute_similarity(
         self,
