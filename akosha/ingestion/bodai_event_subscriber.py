@@ -61,6 +61,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from akosha.models import RESERVED_WATERMARK_CONVERSATION_ID, HotRecord
+from akosha.processing.embedding_dim import resolve_embedding_dim
 from akosha.processing.embeddings import get_embedding_service
 
 if TYPE_CHECKING:
@@ -557,8 +558,17 @@ class BodaiToolInvocationSubscriber:
 
     @property
     def embedding_dim(self) -> int:
-        """Embedding dim of the HotStore; used for the zero-vector watermark."""
-        return getattr(self._hot_store, "_embedding_dim", 384)
+        """Embedding dim of the HotStore; used for the zero-vector watermark.
+
+        Falls back to the resolved fleet contract rather than the retired
+        384 default: a 384-wide zero vector cannot be inserted into a
+        1024-wide ``conversations`` column.
+        """
+        for attr in ("_embedding_dim", "embedding_dimension", "embedding_dim"):
+            value = getattr(self._hot_store, attr, None)
+            if isinstance(value, int) and value > 0:
+                return value
+        return resolve_embedding_dim()
 
     @property
     def maintenance_socket_timeout_seconds(self) -> float:

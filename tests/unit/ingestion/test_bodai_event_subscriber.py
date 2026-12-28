@@ -145,9 +145,7 @@ async def _wait_for(condition: Any, *, timeout: float = 5.0) -> bool:
     return False
 
 
-async def _wait_until_processed(
-    sub: Any, client: Any, group: str, *, timeout: float = 5.0
-) -> bool:
+async def _wait_until_processed(sub: Any, client: Any, group: str, *, timeout: float = 5.0) -> bool:
     """Wait until the subscriber has read the entry and it has been acked.
 
     Both halves matter: the pending count is ZERO before the entry is
@@ -237,22 +235,19 @@ class TestTheLiveShapeIsTheOneThatLands:
             client = fakeredis.aioredis.FakeRedis(decode_responses=False)
             try:
                 fixture = json.loads(
-                    (Path(__file__).resolve().parents[2] / "fixtures"
-                     / "bodai_events_stream_entry.json").read_text()
+                    (
+                        Path(__file__).resolve().parents[2]
+                        / "fixtures"
+                        / "bodai_events_stream_entry.json"
+                    ).read_text()
                 )
                 fields = {
-                    key: (
-                        json.dumps(value)
-                        if key in ("payload", "headers")
-                        else value
-                    )
+                    key: (json.dumps(value) if key in ("payload", "headers") else value)
                     for key, value in fixture.items()
                     if key != "stream_entry_fields"
                 }
                 message_id = await client.xadd(STREAM_NAME, fields)
-                message_id = (
-                    message_id.decode() if isinstance(message_id, bytes) else message_id
-                )
+                message_id = message_id.decode() if isinstance(message_id, bytes) else message_id
 
                 group = "akosha-tool-invocation-indexers"
                 sub = BodaiToolInvocationSubscriber(
@@ -365,9 +360,7 @@ class TestTheLiveShapeIsTheOneThatLands:
                     [WATERMARK_CONVERSATION_ID],
                 ).fetchall()
                 conv_ids = sorted(r[0] for r in rows)
-                assert conv_ids == ["evt-new"], (
-                    f"expected only evt-new; got {conv_ids}"
-                )
+                assert conv_ids == ["evt-new"], f"expected only evt-new; got {conv_ids}"
                 assert newer_id > older_id
             finally:
                 await client.aclose()
@@ -422,12 +415,8 @@ class TestTheLiveShapeIsTheOneThatLands:
                     sub._running = False
                     await asyncio.wait_for(loop_task, timeout=1.0)
 
-                count = hot.conn.execute(
-                    "SELECT COUNT(*) FROM conversations"
-                ).fetchone()[0]
-                assert count == 0, (
-                    "the triplet shape was indexed, but no producer writes it"
-                )
+                count = hot.conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+                assert count == 0, "the triplet shape was indexed, but no producer writes it"
             finally:
                 await client.aclose()
         finally:
@@ -473,17 +462,16 @@ class TestTheCountersSayWhatOwedARow:
                 sub._running = True
                 loop_task = asyncio.create_task(sub._run_loop())
                 try:
-                    assert await _wait_for(
-                        lambda: sub.entries_consumed == 1
-                    ), "the entry was not read"
+                    assert await _wait_for(lambda: sub.entries_consumed == 1), (
+                        "the entry was not read"
+                    )
                 finally:
                     sub._running = False
                     await asyncio.wait_for(loop_task, timeout=1.0)
 
                 assert sub.entries_consumed == 1, "the entry was not read"
                 assert sub.entries_candidate == 0, (
-                    "traffic that is not indexable owes no row, and must "
-                    "not arm the stall signal"
+                    "traffic that is not indexable owes no row, and must not arm the stall signal"
                 )
                 assert sub.entries_indexed == 0
             finally:
@@ -932,12 +920,8 @@ class TestARestartStillDeliversNewMessages:
         try:
             server = fakeredis.FakeServer()
             group = "akosha-tool-invocation-indexers"
-            first_client = fakeredis.aioredis.FakeRedis(
-                server=server, decode_responses=False
-            )
-            second_client = fakeredis.aioredis.FakeRedis(
-                server=server, decode_responses=False
-            )
+            first_client = fakeredis.aioredis.FakeRedis(server=server, decode_responses=False)
+            second_client = fakeredis.aioredis.FakeRedis(server=server, decode_responses=False)
             try:
                 # --- first run: index one message, write the watermark
                 monkeypatch.setattr(
@@ -1085,9 +1069,7 @@ class TestTheWatermarkIsAtomicAndMonotonic:
             meta = row[0]
             if isinstance(meta, str):
                 meta = json.loads(meta)
-            assert meta.get("last_message_id") == "1700000000000-9", (
-                "the watermark moved backwards"
-            )
+            assert meta.get("last_message_id") == "1700000000000-9", "the watermark moved backwards"
         finally:
             await _close_hot_store(hot)
 
@@ -1113,9 +1095,7 @@ class TestTheWatermarkIsAtomicAndMonotonic:
                 hot_store=hot,
                 consumer_name="c1",
             )
-            with caplog.at_level(
-                logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"
-            ):
+            with caplog.at_level(logging.WARNING, logger="akosha.ingestion.bodai_event_subscriber"):
                 await asyncio.gather(
                     sub._update_watermark("1700000000000-1"),
                     sub._update_watermark("1700000000000-7"),
@@ -1123,9 +1103,7 @@ class TestTheWatermarkIsAtomicAndMonotonic:
                 )
 
             assert not [
-                rec
-                for rec in caplog.records
-                if "watermark update failed" in rec.message
+                rec for rec in caplog.records if "watermark update failed" in rec.message
             ], "a concurrent watermark update failed"
 
             row = hot.conn.execute(
@@ -1226,9 +1204,7 @@ class TestXreadgroupBlockTimeout:
                 sub._running = True
                 loop_task = asyncio.create_task(sub._run_loop())
                 try:
-                    assert await _wait_for(lambda: bool(captured)), (
-                        "xreadgroup was never called"
-                    )
+                    assert await _wait_for(lambda: bool(captured)), "xreadgroup was never called"
                 finally:
                     sub._running = False
                     # The loop is parked inside xreadgroup for the configured
@@ -1331,3 +1307,24 @@ class TestEnvelopeDecoder:
         # Missing topic — not a valid triplet, not a canonical envelope.
         decoded = sub._decode_envelope({"payload_json": "{}", "headers_json": "{}"})
         assert decoded is None
+
+
+class TestEmbeddingDimFallback:
+    """The zero-vector watermark width comes from the store or the resolver."""
+
+    def test_uses_store_embedding_dim_when_present(self) -> None:
+        from types import SimpleNamespace
+
+        sub = object.__new__(BodaiToolInvocationSubscriber)
+        sub._hot_store = SimpleNamespace(_embedding_dim=768)
+        assert sub.embedding_dim == 768
+
+    def test_falls_back_to_resolved_dim_without_a_store_attribute(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(f"{SUB_MODULE}.resolve_embedding_dim", lambda: 1024)
+        sub = object.__new__(BodaiToolInvocationSubscriber)
+        sub._hot_store = SimpleNamespace()
+        assert sub.embedding_dim == 1024

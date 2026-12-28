@@ -72,6 +72,77 @@ def is_zero_vector(v: list[float]) -> bool:
     return all(abs(x) < 1e-10 for x in v)
 
 
+def _embedding_column_width(conn: Any) -> int | None:
+    """Return ``conversations.embedding``'s declared width, or ``None``.
+
+    DuckDB reports fixed-size array columns as ``FLOAT[1024]``; a missing
+    table, an unsuffixed type, or a connection double that cannot answer
+    ``pragma_table_info`` all return ``None``.
+    """
+    try:
+        row: Any = conn.execute(
+            "SELECT type FROM pragma_table_info('conversations') WHERE name = 'embedding'"
+        ).fetchone()
+    except Exception:  # noqa: BLE001, RUF100 - background_task: connection doubles without pragma support are treated as unknown width
+        return None
+    if row is None or not row[0]:
+        return None
+    match = _EMBEDDING_WIDTH_PATTERN.search(str(row[0]))
+    return int(match.group(1)) if match is not None else None
+
+
+def reconcile_embedding_width(store: Any, conn: Any) -> int | None:
+    """Move a persisted ``conversations`` table aside when its width is stale.
+
+    The substrate creates the table with ``CREATE TABLE IF NOT EXISTS``
+    at its configured width, so a hot.db written at the retired 384
+    width kept ``embedding FLOAT[384]`` after the fleet moved to 1024.
+    Every insert of a 1024-wide vector then failed inside DuckDB with
+    ``Conversion Error: Cannot cast list with length 1024 to array with
+    length 384``, taking the Bodai event subscriber's indexing down.
+
+    Renaming the old table preserves its rows -- their 384-wide vectors
+    belong to a retired embedding space and cannot be searched by the
+    active one anyway -- without rewriting a multi-GB database. The
+    substrate's schema initializer then creates the table at the active
+    width.
+
+    Returns:
+        The stale width that was moved aside, or ``None`` when the
+        column already matches (or there is no table yet).
+    """
+    expected = int(store._embedding_dim)
+    actual = _embedding_column_width(conn)
+    if actual is None or actual == expected:
+        return None
+    legacy_table = f"conversations_legacy_{actual}"
+    suffix = 1
+    while conn.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_name = ?",
+        [legacy_table],
+    ).fetchone():
+        suffix += 1
+        legacy_table = f"conversations_legacy_{actual}_{suffix}"
+    logger.warning(
+        "akosha.hot_store.embedding_width_migrated expected=%s found=%s legacy_table=%s",
+        expected,
+        actual,
+        legacy_table,
+    )
+    # DuckDB refuses to rename a table while indexes depend on it; the
+    # substrate's schema initializer recreates these on the new table.
+    for index_name in (
+        "embedding_hnsw_index",
+        "system_id_index",
+        "timestamp_index",
+        "system_timestamp_index",
+    ):
+        conn.execute(f"DROP INDEX IF EXISTS {index_name}")
+    conn.execute(f"ALTER TABLE conversations RENAME TO {legacy_table}")
+    store._initialize_schema(conn)
+    return actual
+
+
 def ensure_embedding_space_columns(store: Any, conn: Any) -> None:
     """Idempotently add the embedding-space columns to an older table.
 
@@ -222,6 +293,7 @@ __all__ = [
     "ensure_embedding_space_columns",
     "insert_hot_record",
     "is_zero_vector",
+    "reconcile_embedding_width",
     "search_similar_in_space",
     "strip_tz_suffix",
 ]

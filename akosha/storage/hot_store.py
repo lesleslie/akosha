@@ -25,6 +25,7 @@ from akosha.processing.embedding_dim import resolve_embedding_dim, resolve_embed
 from akosha.storage.hot_store_space import (
     ensure_embedding_space_columns,
     insert_hot_record,
+    reconcile_embedding_width,
     search_similar_in_space,
 )
 from akosha.storage.hot_store_space import (
@@ -230,6 +231,7 @@ class HotStore(DuckdbHotStore):
         finally:
             substrate_logger.removeFilter(hnsw_filter)
         async with self._lock:
+            await self._run_off_loop(lambda conn: reconcile_embedding_width(self, conn))
             await self._run_off_loop(lambda conn: ensure_embedding_space_columns(self, conn))
         if self.conn is not None:
             with contextlib.suppress(Exception):
