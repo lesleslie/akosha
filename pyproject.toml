@@ -26,9 +26,7 @@ dependencies = [
     "opentelemetry-api>=1.0.0",
     "opentelemetry-sdk>=1.0.0",
     "opentelemetry-proto>=1.27",
-    "opentelemetry-instrumentation-fastapi>=0.0.0",
     "opentelemetry-instrumentation-asyncio>=0.0.0",
-    "opentelemetry-exporter-otlp>=1.0.0",
     "opentelemetry-exporter-otlp-proto-grpc>=1.27",
     "opentelemetry-exporter-prometheus>=0.40b0,<1.0.0",
     "prometheus-client>=0.20.0",
@@ -38,7 +36,6 @@ dependencies = [
     "circuitbreaker>=2.0.0",
     "pybreaker>=1.0.0",
     "pyjwt>=2.9.0",  # JWT authentication support
-    "cryptography>=50.0.0",  # ed25519 signing for skill/agent distribution (Phase 1.5)
     "pyarrow>=16.0.0",
     "aiohttp>=3.12.14",  # audit C5: imported in akosha/api/middleware.py:116
     "datasketch>=0.6.0",  # audit H2: MinHash for fuzzy deduplication
@@ -352,6 +349,8 @@ dev = [
     "crackerjack>=0.97.1",
     "session-buddy>=0.18.0",
     "fakeredis>=2.20.0",  # fakeredis.aioredis for tests/unit/ingestion/test_bodai_event_subscriber.py
+    "cryptography>=50.0.0",  # ed25519 signing exercised by tests/test_skills_signer.py
+    "opentelemetry-exporter-otlp-proto-http>=1.27",  # HTTP exporter covered by tests/integration/test_otlp_metrics_receiver_e2e.py
 ]
 
 # vector-pg group: pgvector backend for HotStore.

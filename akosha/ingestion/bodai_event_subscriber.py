@@ -686,52 +686,63 @@ class BodaiToolInvocationSubscriber:
         the orchestrator's ``stop()`` always returns.
         """
         self._running = False
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: awaiting a cancelled subscriber task logs any task exception
-                logger.warning("BodaiToolInvocationSubscriber task raised: %s", exc)
+        await self._stop_task(self._task, "task")
         self._task = None
         self._maintenance_active = False
         maintenance = self._maintenance_task
         self._maintenance_task = None
-        if maintenance is not None:
-            if not maintenance.done():
-                maintenance.cancel()
-                try:
-                    await maintenance
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:  # noqa: BLE001, RUF100 - background_task: awaiting a cancelled maintenance task logs any task exception
-                    logger.warning("BodaiToolInvocationSubscriber maintenance task raised: %s", exc)
-            elif not maintenance.cancelled():
-                exc = maintenance.exception()
-                if exc is not None:
-                    logger.warning("BodaiToolInvocationSubscriber maintenance task raised: %s", exc)
+        await self._stop_task(maintenance, "maintenance task", inspect_completed=True)
         client = self._redis_client
         maintenance_client = self._maintenance_client
         self._maintenance_client = None
         if client is not None and self._consumer_name:
             await self._release_consumer(client)
         if client is not None:
-            try:
-                await client.aclose()
-            except Exception:  # noqa: BLE001, RUF100 - background_task: best-effort close of the Redis client on stop
-                with contextlib.suppress(Exception):
-                    await client.close()
+            await self._close_client(client)
             self._redis_client = None
         if maintenance_client is not None and maintenance_client is not client:
-            try:
-                await maintenance_client.aclose()
-            except Exception:  # noqa: BLE001, RUF100 - background_task: best-effort close of the maintenance Redis client on stop
-                with contextlib.suppress(Exception):
-                    await maintenance_client.close()
+            await self._close_client(maintenance_client)
         if not self._consumer_name_supplied:
             self._consumer_name = None
         logger.info("BodaiToolInvocationSubscriber stopped")
+
+    async def _stop_task(
+        self,
+        task: asyncio.Task[Any] | None,
+        label: str,
+        *,
+        inspect_completed: bool = False,
+    ) -> None:
+        """Cancel and await *task*, logging any non-cancel exception.
+
+        ``inspect_completed`` covers the maintenance task, which may have
+        finished with an exception while the loop was stopping; the main
+        loop task is only awaited when it is still running.
+        """
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: awaiting a cancelled subscriber task logs any task exception
+                logger.warning("BodaiToolInvocationSubscriber %s raised: %s", label, exc)
+            return
+        if not inspect_completed or task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("BodaiToolInvocationSubscriber %s raised: %s", label, exc)
+
+    async def _close_client(self, client: Any) -> None:
+        """Best-effort ``aclose`` of a Redis client, falling back to ``close``."""
+        try:
+            await client.aclose()
+        except Exception:  # noqa: BLE001, RUF100 - background_task: best-effort close of the Redis client on stop
+            with contextlib.suppress(Exception):
+                await client.close()
 
     async def _release_consumer(self, client: Any) -> None:
         """Unregister this consumer, but only if it owns no pending messages.

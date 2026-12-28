@@ -203,7 +203,7 @@ class MetricsQuery:
 
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         sql = f"SELECT {_SELECT_COLS} FROM {self._table} {where} {_ORDER} LIMIT ?"
-        params.append(int(limit))
+        params.append(limit)
 
         async with self._store._lock:
             conn = self._store.conn

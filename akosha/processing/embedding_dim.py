@@ -262,7 +262,7 @@ def record_embedding_space(record: object) -> tuple[str | None, int | None]:
 def validate_record_embedding_space(record: object, space: EmbeddingSpace) -> None:
     """Reject a record whose supplied pair disagrees with the store's space."""
     model, dim = record_embedding_space(record)
-    if model is None and dim is None:
+    if model is None is dim:
         return
     validate_stored_embedding_space(
         space,

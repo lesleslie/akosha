@@ -56,7 +56,7 @@ class TestJWTAuthentication:
         """Test JWT generation fails without JWT_SECRET."""
         monkeypatch.delenv("JWT_SECRET", raising=False)
 
-        with pytest.raises(ValueError, match="JWT_SECRET.*required"):
+        with pytest.raises(ValueError, match=r"JWT_SECRET.*required"):
             generate_jwt_token(user_id="test-user")
 
     @pytest.mark.asyncio
@@ -131,8 +131,8 @@ class TestJWTAuthentication:
     async def test_validate_invalid_jwt_token(self) -> None:
         """Test that invalid JWT tokens are rejected."""
         invalid_tokens = [
-            "not.a.valid.jwt.token",
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.invalid",
+            "not-a-valid-jwt",
+            "fake.jwt.token",
             "",
         ]
 

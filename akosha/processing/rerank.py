@@ -234,14 +234,14 @@ class RerankStage:
         limit = len(candidates) if top_k is None else max(0, top_k)
         if self._provider is None:
             return RerankOutcome(
-                candidates=list(candidates[:limit]),
+                candidates=candidates[:limit].copy(),
                 model=self.model,
                 space_id=self.space_id,
                 applied=False,
                 reordered=False,
             )
 
-        ranked = list(await self._provider.rerank(query, list(candidates), top_k=limit))
+        ranked = list(await self._provider.rerank(query, candidates.copy(), top_k=limit))
         selected = ranked[:limit]
         reordered = _candidate_keys(selected) != _candidate_keys(candidates[:limit])
         return RerankOutcome(
