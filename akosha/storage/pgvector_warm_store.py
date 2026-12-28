@@ -17,11 +17,12 @@ Sharding design (option B from the 2026-09-27 design discussion):
   enumeration, not just WHERE-clause filter pushdown).
 
 Quantization contract (matches ``WarmRecord`` from ``akosha/storage/models.py``):
-``WarmRecord.embedding`` is ``list[int]`` (INT8[384] quantized). When a hot
-record ages to warm, the aging service re-quantizes FLOAT→INT8 once at age
-time and inserts the INT8 vector verbatim. The pgvector warm collection
-has ``vector(384)`` columns typed to ``float[]``; the quantized ints are
-stored as ``metadata.quantized=true`` and converted to float on insert
+``WarmRecord.embedding`` is ``list[int]`` quantized at the active embedding
+width (fleet width 1024). When a hot record ages to warm, the aging service
+re-quantizes FLOAT→INT8 once at age time and inserts the INT8 vector verbatim.
+The pgvector warm collection has ``vector(dim)`` columns sized to that active
+width (``vector(1024)`` at the fleet width) typed to ``float[]``; the quantized
+ints are stored as ``metadata.quantized=true`` and converted to float on insert
 (lossy round-trip matches today's DuckDB-on-disk behavior).
 """
 

@@ -17,7 +17,7 @@ Akosha is a universal memory aggregation system designed to ingest and store mas
 
 - **Initial**: 100-1,000 Session-Buddy systems
 - **Target**: 10,000+ systems
-- **Data Types**: Vector embeddings (FLOAT[384]), time-series metrics, knowledge graphs, conversation text
+- **Data Types**: Vector embeddings (FLOAT[1024], fleet width), time-series metrics, knowledge graphs, conversation text
 - **Access Patterns**: Real-time search, batch analytics, archival retention
 
 ______________________________________________________________________

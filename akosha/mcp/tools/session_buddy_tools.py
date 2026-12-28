@@ -170,7 +170,7 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                 {
                     "memory_id": "mem_123",
                     "text": "How to implement JWT authentication",
-                    "embedding": [0.1] * 384,
+                    "embedding": [0.1] * 1024,
                     "metadata": {"source": "http://localhost:8678"},
                 }
             ],
@@ -212,14 +212,14 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
             >>> result = await akosha_store_memory(
             ...     memory_id="mem_123",
             ...     text="How to implement JWT authentication",
-            ...     embedding=[0.1, 0.2, ...],  # 384 dimensions
+            ...     embedding=[0.1, 0.2, ...],  # 1024 dimensions (fleet width)
             ...     metadata={"source": "http://localhost:8678"}
             ... )
             {
                 "status": "stored",
                 "memory_id": "mem_123",
                 "stored_at": "2026-02-08T12:00:00Z",
-                "embedding_dim": 384
+                "embedding_dim": 1024
             }
 
         Security:
@@ -341,13 +341,13 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                         {
                             "memory_id": "mem_1",
                             "text": "First memory",
-                            "embedding": [0.1] * 384,
+                            "embedding": [0.1] * 1024,
                             "metadata": {"source": "http://localhost:8678"},
                         },
                         {
                             "memory_id": "mem_2",
                             "text": "Second memory",
-                            "embedding": [0.3] * 384,
+                            "embedding": [0.3] * 1024,
                         },
                     ]
                 }

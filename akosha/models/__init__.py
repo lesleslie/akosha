@@ -38,7 +38,7 @@ class HotRecord(BaseModel):
     system_id: str
     conversation_id: str
     content: str
-    embedding: list[float]  # FLOAT[384]
+    embedding: list[float]  # FLOAT[embedding_dim] (fleet width 1024)
     timestamp: datetime
     metadata: dict[str, Any]
     #: Optional embedding-space pair; when supplied it must agree with the
@@ -52,7 +52,7 @@ class WarmRecord(BaseModel):
 
     system_id: str
     conversation_id: str
-    embedding: list[int]  # INT8[384] (quantized)
+    embedding: list[int]  # INT8[embedding_dim] (quantized)
     summary: str  # Extractive summary (3 sentences)
     timestamp: datetime
     metadata: dict[str, Any]

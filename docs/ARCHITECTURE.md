@@ -97,7 +97,7 @@ sequenceDiagram
 
 **Characteristics**:
 
-- Full embeddings (FLOAT[384])
+- Full embeddings (FLOAT[1024], fleet width)
 - Sub-100ms latency
 - All conversation content
 - High memory footprint
@@ -109,7 +109,7 @@ CREATE TABLE conversations (
     system_id VARCHAR,
     conversation_id VARCHAR PRIMARY KEY,
     content TEXT,
-    embedding FLOAT[384],
+    embedding FLOAT[1024],
     timestamp TIMESTAMP,
     metadata JSON,
     content_hash VARCHAR,
@@ -137,7 +137,7 @@ CREATE INDEX system_timestamp_index ON conversations (system_id, timestamp);
 
 **Characteristics**:
 
-- Compressed embeddings (INT8[384], 75% size reduction)
+- Compressed embeddings (INT8[1024], fleet width, 75% size reduction)
 - Extractive summaries (3 sentences)
 - 100-500ms latency
 - Lower memory footprint
@@ -148,7 +148,7 @@ CREATE INDEX system_timestamp_index ON conversations (system_id, timestamp);
 CREATE TABLE conversations (
     system_id VARCHAR,
     conversation_id VARCHAR PRIMARY KEY,
-    embedding INT8[384],  -- Quantized
+    embedding INT8[1024],  -- Quantized
     summary TEXT,           -- Extractive summary
     timestamp TIMESTAMP,
     metadata JSON,
@@ -232,7 +232,7 @@ similarity = jaccard(fingerprint1, fingerprint2)
 
 - `M = 16` (connections per node)
 - `ef_construction = 200` (index quality)
-- Dimension: 384
+- Dimension: 1024 (fleet width)
 
 **Performance**:
 

@@ -74,8 +74,8 @@ await service.initialize()
 text = "FastAPI is a modern, fast web framework for building APIs with Python 3.7+"
 embedding = await service.generate_embedding(text)
 
-# Returns: numpy array of shape (384,)
-print(f"Embedding shape: {embedding.shape}")  # (384,)
+# Returns: numpy array of shape (1024,) (fleet width)
+print(f"Embedding shape: {embedding.shape}")  # (1024,)
 print(f"Embedding dtype: {embedding.dtype}")  # float32
 ```
 

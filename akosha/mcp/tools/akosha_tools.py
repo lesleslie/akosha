@@ -137,7 +137,7 @@ def register_embedding_tools(
             examples=[
                 {
                     "text": "how to implement JWT authentication in FastAPI",
-                    "description": "Generate 384-dimensional vector embedding",
+                    "description": "Generate a fleet-width (1024-dim) vector embedding",
                 }
             ],
         )
@@ -147,12 +147,14 @@ def register_embedding_tools(
     ) -> dict[str, Any]:
         """Generate semantic embedding for text.
 
-        Creates a 384-dimensional vector embedding using the all-MiniLM-L6-v2
-        model running locally via ONNX runtime. The embedding captures semantic
-        meaning of the text for similarity search and retrieval.
+        Creates a semantic vector embedding using the Oneiric hybrid
+        embedding chain (OpenAI ``text-embedding-3-large`` at the fleet
+        width of 1024 dimensions by default). The embedding captures
+        semantic meaning of the text for similarity search and retrieval.
 
-        The service gracefully degrades to fallback mode if the model is
-        unavailable, returning deterministic mock embeddings.
+        There is no local ONNX/MiniLM model and no mock fallback: the
+        service reports ``mode: real`` only when a backend probed
+        successfully.
 
         Args:
             text: Input text to embed. Should be a meaningful phrase or sentence.
@@ -162,7 +164,7 @@ def register_embedding_tools(
         Returns:
             dict[str, Any]: Embedding result containing:
                 - text (str): Original input text
-                - embedding_dim (int): Dimension of embedding vector (384)
+                - embedding_dim (int): Dimension of embedding vector (fleet width, 1024)
                 - embedding (list[float]): Embedding vector as list
                 - mode (str): "real" if using actual model, "fallback" if using mock
 
@@ -176,7 +178,7 @@ def register_embedding_tools(
             ... )
             >>> embedding = result["embedding"]
             >>> len(embedding)
-            384
+            1024
             >>> result["mode"]
             'real'
         """
@@ -209,8 +211,8 @@ def register_embedding_tools(
         """Generate embeddings for multiple texts.
 
         Efficiently processes multiple texts in batches for better throughput.
-        Uses the same all-MiniLM-L6-v2 model with vectorized operations
-        for improved performance.
+        Uses the same active embedding backend as ``akosha_generate_embedding``
+        with vectorized operations for improved performance.
 
         Args:
             texts: List of input texts to embed. Each text will be processed
@@ -222,7 +224,7 @@ def register_embedding_tools(
         Returns:
             dict[str, Any]: Batch embedding result containing:
                 - count (int): Number of embeddings generated
-                - embedding_dim (int): Dimension of each embedding (384)
+                - embedding_dim (int): Dimension of each embedding (fleet width, 1024)
                 - embeddings (list[list[float]]): List of embedding vectors
                 - mode (str): "real" or "fallback" mode indicator
 
@@ -237,7 +239,7 @@ def register_embedding_tools(
             >>> result["count"]
             2
             >>> len(result["embeddings"][0])
-            384
+            1024
         """
         # Validate input
         params = validate_request(

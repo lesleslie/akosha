@@ -29,13 +29,14 @@ class ConversationMetadata(BaseModel):
 class HotRecord(BaseModel):
     """Record for hot tier storage (0-7 days).
 
-    Contains full content with FLOAT[384] embeddings for vector search.
+    Contains full content with FLOAT embeddings at the active width
+    (fleet width 1024) for vector search.
     """
 
     system_id: str
     conversation_id: str
     content: str
-    embedding: list[float]  # FLOAT[384] for vector similarity search
+    embedding: list[float]  # FLOAT[embedding_dim] (fleet width 1024) for vector similarity search
     timestamp: datetime
     metadata: dict[str, Any] = Field(default_factory=dict)  # Plain dict for DuckDB JSON
     #: Optional embedding-space pair; when supplied it must agree with the
@@ -47,12 +48,13 @@ class HotRecord(BaseModel):
 class WarmRecord(BaseModel):
     """Record for warm tier storage (7-90 days).
 
-    Contains compressed INT8[384] embeddings and 3-sentence summary.
+    Contains compressed INT8 embeddings at the active width (fleet width
+    1024) and a 3-sentence summary.
     """
 
     system_id: str
     conversation_id: str
-    embedding: list[int]  # INT8[384] quantized (75% size reduction)
+    embedding: list[int]  # INT8[embedding_dim] quantized (fleet width 1024; 75% size reduction)
     summary: str  # Extractive summary (3 sentences)
     timestamp: datetime
     metadata: dict[str, Any] = Field(default_factory=dict)  # Plain dict for DuckDB JSON
