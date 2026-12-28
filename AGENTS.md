@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-This is the canonical instruction file for this repository, loaded by Pax and
-other coding-agent hosts. Claude Code reads it through the `CLAUDE.md` pointer.
+This is the canonical instruction file for this repository, loaded by Pax,
+Claude Code, and other coding-agent hosts.
 
 ## Project Overview
 
