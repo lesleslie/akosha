@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.30.0] - 2026-12-27
+
+### Changed
+
+- deps: Update Oneiric observability imports and adapter names
+- embedding: Source model contract from Oneiric
+- events: Fold the eventbridge adapter module into the publisher (Plan 6 Phase 5.1)
+- Exec-index/plan16-task10-runtime-client -> main
+- Feat/akosha-feed-truthfulness -> main
+- Feat/akosha-rerank-stage -> main
+- Feat/akosha-vector-space-id -> main
+- Feat/hostint-p1-merge-hook -> main
+- Feat/hostint-p3-roots-akosha -> main
+- Feat/hostint-p3-signer-akosha -> main
+- Feat/hostint-p3-skills-akosha -> main
+- Feat/hostint-p4-instructions -> main
+- Fix/bounded-health-counts -> main
+- Fix/fleet-akosha-analytics-feeds -> main
+- Fix/fleet-akosha-redis-subscriber -> main
+- Fix/fleet-akosha-server-wiring -> main
+- Fix/fleet-akosha-store-memory -> main
+- Fix/fleet-akosha-warm-width -> main
+- Fix/retention-14-days -> main
+- mcp: Expose OTel span reads in standard profile
+- Rename shell adapter module to component (Plan 6 Phase 4)
+- Ruff-phases-3-8 -> main
+
+### Fixed
+
+- Clear comprehensive hook findings (pyscn, betterleaks, creosote, refurb)
+- embeddings: Use Oneiric cloud embedding chain with secrets.env wiring
+- lint: Clear remaining BLE001 findings
+- observability: Expose exponential histograms with all-zero negative buckets
+- storage: Migrate persisted conversations table to active embedding width
+
+### Documentation
+
+- mcp: Update stale 384 embedding descriptions to the 1024 fleet width
+
+### Build
+
+- deps: Require Oneiric 0.42.2
+- deps: Require Oneiric 0.42.3 and Crackerjack 0.97.1
+
+### Internal
+
+- deps: Raise oneiric floor to >=0.43.0
+- gitignore: Ignore project-local .mcp.json and untrack it
+- traceability: Stamp REQ-MCPTD-006 on akosha tool registrations
+
 ## [0.29.2] - 2026-12-19
 
 ### Changed

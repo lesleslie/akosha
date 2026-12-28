@@ -8,7 +8,7 @@
 
 Universal memory aggregation and cross-system analytics for distributed systems.
 
-**Version:** 0.29.2
+**Version:** 0.30.0
 
 ## Quick Links
 
