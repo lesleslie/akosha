@@ -25,6 +25,8 @@ suite with a different key set.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -379,14 +381,9 @@ async def test_an_undecodable_http_metrics_body_answers_like_an_empty_export(
     retryable failure, matching ``/v1/traces``.
     """
     result = await receiver._handle_metrics_http(b"{not protobuf")
-    assert result == {
-        "received": 0,
-        "inserted": 0,
-        "deduped": 0,
-        "rejected": 0,
-        "exported": 0,
-        "error_message": "",
-    }
+    assert result["received"] == result["inserted"] == result["deduped"] == 0
+    assert result["rejected"] == result["exported"] == 0
+    assert "undecodable request body" in result["error_message"]
     assert _sample("akosha_otlp_http_body_undecodable_total ") == 1.0
     assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(0,)]
 
@@ -1405,3 +1402,162 @@ async def test_the_family_and_resource_caps_bound_the_registry() -> None:
     assert len(bridge._families) == 3
     assert bridge.dropped_by_reason.get("family_cap") == 3
     assert bridge.dropped_by_reason.get("target_info_cap") == 1
+
+
+# ── OTLP/HTTP JSON & Splitrail metrics (# req: REQ-SPLITRAIL-001, REQ-SPLITRAIL-002) ──
+
+
+async def test_an_http_metrics_json_body_is_decoded_into_the_substrate(
+    receiver: OTLPReceiver,
+) -> None:
+    """# req: REQ-SPLITRAIL-004
+
+    Splitrail's metrics payload carries the real metric names: the
+    ``gen_ai.client.token.usage`` histogram and the ``splitrail.cost.usd``
+    sum. Both parse and land without schema changes.
+    """
+    payload = (
+        Path(__file__).resolve().parents[2] / "fixtures" / "otlp" / "splitrail_metrics.json"
+    ).read_bytes()
+    result = await receiver._handle_metrics_http(payload, "application/json")
+    assert result["received"] == 2
+    assert result["inserted"] == 2
+    assert result["rejected"] == 0
+    rows = _stored(
+        receiver,
+        "SELECT metric_name, data_type, service_name, service_namespace, unit, "
+        "value_sum, value_count, is_monotonic FROM metrics_substrate ORDER BY metric_name",
+    )
+    assert rows[0][0] == "gen_ai.client.token.usage"
+    assert rows[0][1] == "histogram"
+    assert rows[0][2] == "splitrail"
+    assert rows[0][3] == ""
+    assert rows[0][4] == "{token}"
+    assert float(rows[0][5]) == pytest.approx(1000.0)
+    assert rows[0][6] == 10
+    assert rows[1][0] == "splitrail.cost.usd"
+    assert rows[1][1] == "sum"
+    assert rows[1][2] == "splitrail"
+    assert rows[1][3] == ""
+    assert rows[1][4] == "USD"
+    assert float(rows[1][5]) == pytest.approx(48.031938)
+    assert rows[1][7] is True
+    attrs = _stored(
+        receiver,
+        "SELECT attributes FROM metrics_substrate WHERE metric_name = 'gen_ai.client.token.usage'",
+    )[0][0]
+    assert json.loads(attrs)["gen_ai.token.type"] == "input"
+
+
+async def test_an_http_metrics_json_body_with_an_exemplar_ingests(
+    receiver: OTLPReceiver,
+) -> None:
+    payload = (
+        Path(__file__).resolve().parents[2]
+        / "fixtures"
+        / "otlp"
+        / "splitrail_metrics_exemplar.json"
+    ).read_bytes()
+    result = await receiver._handle_metrics_http(payload, "application/json")
+    assert result["received"] == 1
+    assert result["inserted"] == 1
+    assert result["rejected"] == 0
+
+
+async def test_an_undecodable_http_metrics_json_body_surfaces_the_decode_error(
+    receiver: OTLPReceiver,
+) -> None:
+    result = await receiver._handle_metrics_http(b"{not json", "application/json")
+    assert result["received"] == result["inserted"] == result["deduped"] == 0
+    assert result["rejected"] == result["exported"] == 0
+    assert "undecodable request body" in result["error_message"]
+    assert _sample("akosha_otlp_http_body_undecodable_total ") == 1.0
+    assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(0,)]
+
+
+async def test_unknown_json_fields_are_not_silently_ignored_on_metrics(
+    receiver: OTLPReceiver,
+) -> None:
+    result = await receiver._handle_metrics_http(b'{"unknownField": 1}', "application/json")
+    assert result["received"] == 0
+    assert "undecodable request body" in result["error_message"]
+    assert _sample("akosha_otlp_http_body_undecodable_total ") == 1.0
+    assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(0,)]
+
+
+async def test_decoded_metrics_batch_over_max_batch_size_is_rejected(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An over-cap metric export reports its decoded count as rejected."""
+    monkeypatch.setattr(receiver, "MAX_BATCH_SIZE", 1)
+    payload = (
+        Path(__file__).resolve().parents[2] / "fixtures" / "otlp" / "splitrail_metrics.json"
+    ).read_bytes()
+    result = await receiver._handle_metrics_http(payload, "application/json")
+    assert result["received"] == 2
+    assert result["inserted"] == result["deduped"] == result["exported"] == 0
+    assert result["rejected"] == 2
+    assert "MAX_BATCH_SIZE=1" in result["error_message"]
+    assert _sample("akosha_otlp_http_body_undecodable_total ") in (None, 0.0)
+    assert _sample('akosha_otlp_metrics_rejected_total{field="batch_size"} ') == 2.0
+    assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(0,)]
+
+
+async def test_a_protobuf_metrics_batch_over_cap_is_rejected_with_decoded_count(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(receiver, "MAX_BATCH_SIZE", 1)
+    request = metrics_service_pb2.ExportMetricsServiceRequest(
+        resource_metrics=[
+            metrics_pb2.ResourceMetrics(
+                resource=resource_pb2.Resource(
+                    attributes=[common_pb2.KeyValue(key="service.name", value=_sv("svc"))]
+                ),
+                scope_metrics=[
+                    metrics_pb2.ScopeMetrics(
+                        metrics=[
+                            metrics_pb2.Metric(
+                                name="a",
+                                gauge=metrics_pb2.Gauge(
+                                    data_points=[
+                                        metrics_pb2.NumberDataPoint(time_unix_nano=TS, as_int=1),
+                                        metrics_pb2.NumberDataPoint(
+                                            time_unix_nano=TS + 1, as_int=2
+                                        ),
+                                    ]
+                                ),
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    result = await receiver._handle_metrics_batch(request)
+    assert result["received"] == 2
+    assert result["inserted"] == result["deduped"] == result["exported"] == 0
+    assert result["rejected"] == 2
+    assert "MAX_BATCH_SIZE=1" in result["error_message"]
+    assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(0,)]
+
+
+async def test_a_malformed_exemplar_hex_id_drops_only_the_exemplar(
+    receiver: OTLPReceiver,
+) -> None:
+    payload = (
+        (
+            Path(__file__).resolve().parents[2]
+            / "fixtures"
+            / "otlp"
+            / "splitrail_metrics_exemplar.json"
+        )
+        .read_bytes()
+        .replace(b"0123456789abcdef0123456789abcdef", b"not-hex")
+    )
+    result = await receiver._handle_metrics_http(payload, "application/json")
+    assert result["received"] == 1
+    assert result["inserted"] == 1
+    assert result["rejected"] == 0
+    assert "1 exemplar(s) dropped: malformed trace/span ID" in result["error_message"]
+    assert _sample("akosha_otlp_http_body_exemplars_dropped_total ") == 1.0
+    assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(1,)]

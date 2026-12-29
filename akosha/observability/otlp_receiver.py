@@ -43,11 +43,14 @@ import json
 import logging
 import math
 import random
+import re
 import time
+import zlib
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
+from google.protobuf import json_format
 from google.protobuf.message import DecodeError
 from oneiric.core.lifecycle import LifecycleError
 
@@ -62,6 +65,79 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: 16 MiB cap on an OTLP/HTTP request body (# req: REQ-SPLITRAIL-001).
+#: Checked before content-type dispatch on both routes so an oversized
+#: payload never reaches the JSON or protobuf decoder.
+MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
+
+#: 4 MiB cap on an OTLP/HTTP JSON body (# req: REQ-SPLITRAIL-001).
+#: ``json.loads`` materialises roughly 7-10x the input size as Python
+#: objects, so a 16 MiB JSON body expands past 100 MiB before the batch-size
+#: check can reject it. JSON is capped lower than protobuf; a gzip JSON body
+#: is held to the same cap after inflate.
+MAX_JSON_BODY_BYTES: int = 4 * 1024 * 1024
+
+#: OTLP/HTTP JSON media type. Content-Type parameters (e.g. charset) are
+#: stripped before matching; any other media type (including an absent one)
+#: falls back to the existing protobuf path.
+_JSON_MEDIA_TYPE = "application/json"
+
+#: Splitrail 3.13.3 emits only service.name/service.version/telemetry.sdk.*
+#: on the resource. Akosha requires service.namespace on a span and
+#: allowlists only bodai/cli-tools, so the receiver defaults Splitrail's
+#: missing namespace to the existing cli-tools entry rather than widening
+#: the allowlist for one exporter -- but ONLY when the receiver's
+#: ResourceAttributeValidator allowlist admits that namespace, so the
+#: default cannot bypass the allowlist gate. Span-only: the metric
+#: contract stores "" for an undeclared namespace and must not invent one.
+_SPLITRAIL_SERVICE_NAME = "splitrail"
+_SPLITRAIL_DEFAULT_NAMESPACE = "cli-tools"
+
+#: OTLP/JSON encodes trace and span IDs as hex strings; protobuf's JSON
+#: mapping treats bytes fields as base64. Each ID is validated against its
+#: fixed hex length before being rewritten to base64 for ParseDict. Both
+#: camelCase (OTLP JSON) and snake_case (protobuf JSON field names) are
+#: accepted by ParseDict and by the in-place converter.
+_OTLP_JSON_ID_FIELDS: dict[str, int] = {
+    "traceId": 32,
+    "trace_id": 32,
+    "spanId": 16,
+    "span_id": 16,
+    "parentSpanId": 16,
+    "parent_span_id": 16,
+}
+
+#: Metric data-point containers that can carry exemplars.
+_METRIC_DATA_KEYS: tuple[str, ...] = (
+    "sum",
+    "gauge",
+    "histogram",
+    "exponentialHistogram",
+    "exponential_histogram",
+    "summary",
+)
+
+
+class _UndecodableBody(ValueError):
+    """A body that decoded into bytes but not into an OTLP request message.
+
+    Raised only by the decode/translate helpers. The ID sanitizers run outside
+    any ``_UNDECODABLE_ERRORS`` handler, so a bug there (a stray ValueError or
+    TypeError) propagates as a 500 instead of being reported as an undecodable
+    request body.
+    """
+
+
+#: Exceptions that mean "this body cannot be decoded". Narrow on purpose:
+#: ``_UndecodableBody`` wraps malformed JSON, wrong-signal payloads and
+#: ``ParseDict`` failures; ``DecodeError`` is the protobuf ``ParseFromString``
+#: failure. A sanitizer bug must not match here.
+_UNDECODABLE_ERRORS = (_UndecodableBody, DecodeError)
+
+#: Compiled hex-ID check. ``_hex_id_to_base64`` validates every ID on the
+#: JSON path; a per-character Python loop costs more than the C regex.
+_HEX_ID_RE = re.compile(r"[0-9a-fA-F]+")
+
 
 @dataclass(frozen=True)
 class RowValidationError:
@@ -75,6 +151,37 @@ class RowValidationError:
     field: str
     reason: str
     value: object = None
+
+
+@dataclass(frozen=True)
+class _JsonDecodeIssues:
+    """Malformed per-span or per-exemplar IDs dropped from a JSON payload.
+
+    A malformed ID must not fail the whole batch: valid spans still land and
+    the response reports the drops through ``partial_success``. Dropped spans
+    count as rejected spans; dropped exemplars leave their data point intact
+    and surface as an error message plus the exemplars-dropped counter.
+    """
+
+    dropped_spans: int = 0
+    dropped_exemplars: int = 0
+    #: The dropped span rows themselves, so ``_record_json_issues`` can send
+    #: them to ``_dlq_rows`` rather than only count them.
+    dropped_span_rows: tuple[dict[str, Any], ...] = ()
+    #: Decoded span/point count when the payload exceeded ``MAX_BATCH_SIZE``
+    #: and was rejected whole (0 when the batch is within the cap). Carried so
+    #: the response reports the decoded count as rejected rather than claiming
+    #: zero rejected while throwing the data away.
+    oversized_items: int = 0
+
+    @property
+    def message(self) -> str:
+        parts: list[str] = []
+        if self.dropped_spans:
+            parts.append(f"{self.dropped_spans} span(s) dropped: malformed trace/span ID")
+        if self.dropped_exemplars:
+            parts.append(f"{self.dropped_exemplars} exemplar(s) dropped: malformed trace/span ID")
+        return "; ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -113,6 +220,10 @@ class OTLPReceiver:
     # Spec §6: tunables pinned at class level so they are discoverable in
     # tooling and patchable per-test.
     MAX_BATCH_SIZE: int = 512
+    #: Concurrent JSON decodes allowed at once. Each decode can hold a few
+    #: times the body size in Python objects, so a burst of max-size exports
+    #: must not multiply that allocation without bound.
+    MAX_CONCURRENT_JSON_DECODES: int = 2
     PROMETHEUS_PORT: int = 9464
     GRPC_PORT: int = 4317
     HTTP_PORT: int = 4318
@@ -185,6 +296,7 @@ class OTLPReceiver:
         self._http_runner: Any | None = None
         self._http_task: asyncio.Task[None] | None = None
         self._running = False
+        self._json_decode_semaphore: asyncio.Semaphore | None = None
         # Counters the operator reads to tell "receiving" from "receiving
         # nothing new" apart. In-process for PR-A3; the Prometheus exporter
         # that publishes them is PR-A4's job.
@@ -375,6 +487,173 @@ class OTLPReceiver:
         self._grpc_server.add_insecure_port(f"127.0.0.1:{self._grpc_port}")
         await self._grpc_server.start()
 
+    def _build_http_app(self) -> Any:
+        """Build the Starlette app behind :meth:`_start_http`.
+
+        Built as its own method so route tests can drive the content-type
+        dispatch, the 16 MiB body cap and the response media type through an
+        ASGI transport without binding a port.
+        """
+        from starlette.applications import Starlette
+        from starlette.responses import Response
+        from starlette.routing import Route
+
+        async def traces(request: Any) -> Response:
+            body, status, decode_error = await self._read_encoded_body(request)
+            if status == 413:
+                return Response(status_code=413, content=b"", media_type="text/plain")
+            content_type = request.headers.get("content-type")
+            if body is None:
+                result = {
+                    "inserted": 0,
+                    "deduped": 0,
+                    "rejected": 0,
+                    "error_message": decode_error,
+                }
+            else:
+                result = await self._handle_http(body, content_type)
+            # OTLP/HTTP success is 200 with an ExportTraceServiceResponse.
+            # Per the spec's partial-success semantics, rejected rows do NOT
+            # make the export a failure — the producer has already handed the
+            # data over and will not retry a 4xx. Rejections surface via
+            # _dlq_rows and the counters instead.
+            response = _trace_export_response(result)
+            if _is_json_content_type(content_type):
+                return Response(
+                    status_code=200,
+                    content=_export_response_json(response),
+                    media_type="application/json",
+                )
+            return Response(
+                status_code=200,
+                content=response.SerializeToString(),
+                media_type="application/x-protobuf",
+            )
+
+        async def metrics(request: Any) -> Response:
+            body, status, decode_error = await self._read_encoded_body(request)
+            if status == 413:
+                return Response(status_code=413, content=b"", media_type="text/plain")
+            content_type = request.headers.get("content-type")
+            if body is None:
+                result = {
+                    "received": 0,
+                    "inserted": 0,
+                    "deduped": 0,
+                    "rejected": 0,
+                    "exported": 0,
+                    "error_message": decode_error,
+                }
+            else:
+                result = await self._handle_metrics_http(body, content_type)
+            # OTLP/HTTP success is 200 with an ExportMetricsServiceResponse.
+            # Rejected points ride on partial_success, matching the gRPC
+            # servicer; an empty response serializes to b"".
+            response = _metrics_export_response(result)
+            if _is_json_content_type(content_type):
+                return Response(
+                    status_code=200,
+                    content=_export_response_json(response),
+                    media_type="application/json",
+                )
+            return Response(
+                status_code=200,
+                content=response.SerializeToString(),
+                media_type="application/x-protobuf",
+            )
+
+        return Starlette(
+            routes=[
+                Route("/v1/traces", traces, methods=["POST"]),
+                Route("/v1/metrics", metrics, methods=["POST"]),
+            ]
+        )
+
+    async def _read_capped_body(self, request: Any, max_bytes: int | None = None) -> bytes | None:
+        """Stream the request body, aborting above the body cap.
+
+        The cap defaults to ``MAX_HTTP_BODY_BYTES`` (16 MiB) and can be
+        lowered per request (JSON bodies use ``MAX_JSON_BODY_BYTES``). The
+        declared ``content-length`` is checked first so an oversized
+        upload is refused without reading it. Chunked requests declare no
+        length, so ``request.stream()`` is consumed chunk by chunk and returns
+        ``None`` the moment the accumulated body crosses the cap instead of
+        buffering the whole payload first. Returning ``None`` makes the route
+        answer 413 before any decode is attempted.
+
+        Chunks are accumulated in a list rather than a ``bytearray`` and
+        copied once with ``b"".join`` -- a bytearray plus ``bytes(...)``
+        would hold two full copies at peak. A single-chunk body (the common
+        case) is returned as-is with no copy at all.
+        """
+        cap = MAX_HTTP_BODY_BYTES if max_bytes is None else max_bytes
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > cap:
+                    logger.warning(
+                        "akosha.otlp_receiver.http_body_too_large declared_bytes=%s",
+                        declared,
+                    )
+                    return None
+            except ValueError:
+                pass
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            if not isinstance(chunk, bytes):
+                chunk = bytes(chunk)
+            total += len(chunk)
+            if total > cap:
+                logger.warning("akosha.otlp_receiver.http_body_too_large bytes=%s", total)
+                return None
+            chunks.append(chunk)
+        if not chunks:
+            return b""
+        if len(chunks) == 1:
+            return chunks[0]
+        return b"".join(chunks)
+
+    async def _read_encoded_body(self, request: Any) -> tuple[bytes | None, int, str]:
+        """Read the capped body and undo ``Content-Encoding`` (gzip).
+
+        Returns ``(body, 0, "")`` on success, ``(None, 413, "")`` when the
+        body or its decompression exceeds the cap (lighter for JSON), and
+        ``(None, 200, message)`` for an unsupported or corrupt encoding -- an
+        undecodable body is counted and reported through ``partial_success``
+        rather than answered with 4xx, matching the JSON/protobuf decode path.
+
+        The gzip inflate runs in a worker thread: uvicorn and grpc.aio share
+        one event loop, and inflating a 16 MiB gzip body synchronously here
+        would stall both signals' Export while it runs.
+        """
+        content_type = request.headers.get("content-type")
+        cap = _body_cap_for(content_type)
+        raw = await self._read_capped_body(request, cap)
+        if raw is None:
+            return (None, 413, "")
+        encoding = request.headers.get("content-encoding")
+        try:
+            decoded = await asyncio.to_thread(_decode_content_encoding, raw, encoding)
+        except ValueError as exc:
+            logger.warning(
+                "akosha.otlp_receiver.http_body_undecodable encoding=%s exc=%s",
+                encoding,
+                exc,
+            )
+            otlp_metrics.http_body_undecodable_total.inc()
+            return (None, 200, f"undecodable request body: {exc}")
+        if decoded is None:
+            return (None, 413, "")
+        if len(decoded) > cap:
+            logger.warning(
+                "akosha.otlp_receiver.http_body_too_large bytes=%s cap=%s",
+                len(decoded),
+                cap,
+            )
+            return (None, 413, "")
+        return (decoded, 0, "")
+
     async def _start_http(self) -> None:
         """Bind the OTLP/HTTP listener on ``/v1/traces`` and ``/v1/metrics``.
 
@@ -383,39 +662,8 @@ class OTLPReceiver:
         make the lifespan's reverse-order teardown impossible.
         """
         import uvicorn
-        from starlette.applications import Starlette
-        from starlette.responses import Response
-        from starlette.routing import Route
 
-        async def traces(request: Any) -> Response:
-            body = await request.body()
-            await self._handle_http(body)
-            # OTLP/HTTP success is 200 with an ExportTraceServiceResponse.
-            # Per the spec's partial-success semantics, rejected rows do NOT
-            # make the export a failure — the producer has already handed the
-            # data over and will not retry a 4xx. Rejections surface via
-            # _dlq_rows and the counters instead.
-            return Response(status_code=200, content=b"", media_type="application/x-protobuf")
-
-        async def metrics(request: Any) -> Response:
-            body = await request.body()
-            result = await self._handle_metrics_http(body)
-            # OTLP/HTTP success is 200 with an ExportMetricsServiceResponse.
-            # Rejected points ride on partial_success, matching the gRPC
-            # servicer; an empty response serializes to b"".
-            response = _metrics_export_response(result)
-            return Response(
-                status_code=200,
-                content=response.SerializeToString(),
-                media_type="application/x-protobuf",
-            )
-
-        app = Starlette(
-            routes=[
-                Route("/v1/traces", traces, methods=["POST"]),
-                Route("/v1/metrics", metrics, methods=["POST"]),
-            ]
-        )
+        app = self._build_http_app()
         self._http_runner = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -485,6 +733,89 @@ class OTLPReceiver:
                 return RowValidationError(field="attributes", reason="json", value=str(exc))
         return None
 
+    def _apply_splitrail_namespace_default(self, span: dict[str, Any]) -> None:
+        """Default Splitrail's missing namespace, gated on the validator allowlist.
+
+        Splitrail 3.13.3 declares ``service.name=splitrail`` and emits no
+        ``service.namespace``. The default must not bypass the namespace
+        allowlist gate: it is applied only when ``service_namespace`` is
+        absent, ``service_name`` is Splitrail, and the receiver's
+        ``ResourceAttributeValidator`` actually admits the derived
+        namespace. The row then still runs through ``pre_validate`` and
+        the validator, and a receiver whose allowlist excludes the
+        namespace quarantines the span as namespace-less.
+        """
+        if span.get("service_namespace") is not None:
+            return
+        if span.get("service_name") != _SPLITRAIL_SERVICE_NAME:
+            return
+        if _SPLITRAIL_DEFAULT_NAMESPACE in self._resource_validator.allowed_namespaces:
+            span["service_namespace"] = _SPLITRAIL_DEFAULT_NAMESPACE
+
+    def _json_decode_slot(self) -> asyncio.Semaphore:
+        """Semaphore bounding concurrent JSON decodes on this receiver."""
+        if self._json_decode_semaphore is None:
+            self._json_decode_semaphore = asyncio.Semaphore(self.MAX_CONCURRENT_JSON_DECODES)
+        return self._json_decode_semaphore
+
+    def _reject_oversized_spans(self, count: int) -> dict[str, Any]:
+        """Reject a span export whose decoded count exceeds ``MAX_BATCH_SIZE``.
+
+        The body decoded fine and the spans were thrown away, so the answer
+        reports the decoded count as rejected -- not zero rejected with the
+        body booked undecodable, which would tell the producer nothing was
+        lost while every span was discarded.
+        """
+        self.batches_total += 1
+        self.cycles_total += 1
+        self.last_batch_at = time.time()
+        self.rows_rejected_total += count
+        otlp_metrics.spans_received_total.inc(count)
+        otlp_metrics.spans_rejected_total.labels(field="batch_size").inc(count)
+        logger.warning(
+            "akosha.otlp_receiver.batch_too_large signal=traces count=%s max=%s",
+            count,
+            self.MAX_BATCH_SIZE,
+        )
+        return {
+            "inserted": 0,
+            "deduped": 0,
+            "rejected": count,
+            "error_message": (
+                f"batch of {count} spans exceeds MAX_BATCH_SIZE={self.MAX_BATCH_SIZE}"
+            ),
+        }
+
+    def _reject_oversized_points(self, count: int) -> dict[str, Any]:
+        """Reject a metric export whose decoded count exceeds ``MAX_BATCH_SIZE``.
+
+        The twin of :meth:`_reject_oversized_spans`: rejected carries the
+        decoded data-point count so ``partial_success`` reports the loss.
+        """
+        self.metrics_batches_total += 1
+        self.metrics_cycles_total += 1
+        self.metrics_last_batch_at = time.time()
+        self.metrics_received_total += count
+        self.metrics_rejected_total += count
+        otlp_metrics.metrics_batches_total.inc()
+        otlp_metrics.metrics_received_total.inc(count)
+        otlp_metrics.metrics_rejected_total.labels(field="batch_size").inc(count)
+        logger.warning(
+            "akosha.otlp_receiver.batch_too_large signal=metrics count=%s max=%s",
+            count,
+            self.MAX_BATCH_SIZE,
+        )
+        return {
+            "received": count,
+            "inserted": 0,
+            "deduped": 0,
+            "rejected": count,
+            "exported": 0,
+            "error_message": (
+                f"batch of {count} data points exceeds MAX_BATCH_SIZE={self.MAX_BATCH_SIZE}"
+            ),
+        }
+
     async def _handle_batch(self, batch: Any) -> dict[str, Any]:
         """Validate every row; INSERT the good ones; quarantine the bad.
 
@@ -499,12 +830,15 @@ class OTLPReceiver:
         whether the loss takes the producer's retry budget with it.
         """
         spans = _extract_spans(batch).copy()
+        if len(spans) > self.MAX_BATCH_SIZE:
+            return self._reject_oversized_spans(len(spans))
         self.batches_total += 1
         self.cycles_total += 1
         self.last_batch_at = time.time()
         good: list[dict[str, Any]] = []
         bad: list[tuple[RowValidationError, dict[str, Any]]] = []
         for span in spans:
+            self._apply_splitrail_namespace_default(span)
             error = self.pre_validate(span)
             if error is None:
                 # PR-A6: allowlist check, AFTER the required-field check.
@@ -529,6 +863,7 @@ class OTLPReceiver:
         inserted, deduped = (0, 0)
         insert_error = ""
         if good:
+            good = _normalize_row_columns(good)
             try:
                 inserted, deduped = await self._hot_store.insert_spans_substrate(good)
             except Exception as exc:
@@ -576,26 +911,109 @@ class OTLPReceiver:
             "error_message": insert_error,
         }
 
-    async def _handle_http(self, body: bytes) -> dict[str, Any]:
-        """Decode an OTLP/HTTP protobuf body and run it through the batch path.
+    async def _handle_http(self, body: bytes, content_type: str | None = None) -> dict[str, Any]:
+        """Decode an OTLP/HTTP body and run it through the batch path.
 
-        An undecodable body returns the same counts-with-zero-rejected shape as
-        a successful empty export. A malformed protobuf payload is the
-        producer's bug and not a reason to answer 4xx — the producer would then
-        retry a payload that can never parse.
+        ``application/json`` bodies are decoded as OTLP/HTTP JSON
+        (``# req: REQ-SPLITRAIL-001``): hex trace/span IDs are converted in
+        place before ``ParseDict``, and a malformed ID drops only its span with
+        partial-success reporting. Splitrail's missing service.namespace is
+        defaulted on the shared span mapping path. Any other content type
+        (including an absent one) is parsed as protobuf, as before.
+
+        An undecodable body returns the counts-with-zero-rejected shape with
+        the decode error in ``error_message``, so ``partial_success`` carries
+        the loss instead of answering an empty 200. A malformed protobuf or
+        JSON payload is the producer's bug and not a reason to answer 4xx --
+        the producer would then retry a payload that can never parse.
+
+        JSON decode is pure CPU (``json.loads``, the ID walk, pure-Python
+        ``ParseDict``), so it runs in a worker thread: uvicorn and grpc.aio
+        share one event loop, and a synchronous decode here stalls gRPC
+        Export for both signals while a large JSON body parses. Concurrent
+        decodes are bounded by ``MAX_CONCURRENT_JSON_DECODES`` so a burst of
+        large exports cannot multiply the decoded-object memory. Only the
+        decode and ``ParseDict`` failures are reported as an undecodable body;
+        an exception from the ID sanitizers propagates as a server error. An
+        over-cap batch answers with the decoded count as rejected rather than
+        booking the body undecodable.
         """
         from opentelemetry.proto.collector.trace.v1 import (
             trace_service_pb2,
         )
 
         request = trace_service_pb2.ExportTraceServiceRequest()
+        issues = _JsonDecodeIssues()
         try:
-            request.ParseFromString(body)
-        except DecodeError:
-            logger.warning("akosha.otlp_receiver.http_body_undecodable bytes=%s", len(body))
+            if _is_json_content_type(content_type):
+                async with self._json_decode_slot():
+                    payload = await asyncio.to_thread(_decode_otlp_json_body, body)
+                    issues = await asyncio.to_thread(
+                        _translate_otlp_json,
+                        request,
+                        payload,
+                        self.MAX_BATCH_SIZE,
+                        "traces",
+                    )
+            else:
+                request.ParseFromString(body)
+        except _UNDECODABLE_ERRORS as exc:
+            logger.warning(
+                "akosha.otlp_receiver.http_body_undecodable bytes=%s exc=%s",
+                len(body),
+                exc,
+            )
             otlp_metrics.http_body_undecodable_total.inc()
-            return {"inserted": 0, "deduped": 0, "rejected": 0}
-        return await self._handle_batch(request)
+            return {
+                "inserted": 0,
+                "deduped": 0,
+                "rejected": 0,
+                "error_message": f"undecodable request body: {exc}",
+            }
+        if issues.oversized_items:
+            return self._reject_oversized_spans(issues.oversized_items)
+        result = await self._handle_batch(request)
+        if issues.dropped_spans or issues.dropped_exemplars:
+            await self._record_json_issues(result, issues, rejected_spans=issues.dropped_spans)
+        return result
+
+    async def _record_json_issues(
+        self, result: dict[str, Any], issues: _JsonDecodeIssues, *, rejected_spans: int = 0
+    ) -> None:
+        """Fold dropped JSON entries into a batch result, DLQ and counters.
+
+        Dropped spans count toward ``rejected`` so ``partial_success``
+        reports them, increment ``spans_received_total`` as well as
+        ``spans_rejected_total`` (so rejected never exceeds received), and are
+        written to ``_dlq_rows`` -- the counter is not the only evidence of
+        what was dropped. Exemplars leave their data point intact, surface in
+        ``error_message`` and increment
+        ``http_body_exemplars_dropped_total`` (they have no DLQ row of their
+        own).
+        """
+        if rejected_spans:
+            self.rows_rejected_total += rejected_spans
+            otlp_metrics.spans_received_total.inc(rejected_spans)
+            otlp_metrics.spans_rejected_total.labels(field="span").inc(rejected_spans)
+            result["rejected"] = int(result.get("rejected", 0)) + rejected_spans
+        if issues.dropped_exemplars:
+            otlp_metrics.http_body_exemplars_dropped_total.inc(issues.dropped_exemplars)
+        if issues.dropped_span_rows:
+            await self._dlq_insert(
+                [
+                    (RowValidationError(field="span", reason="malformed_id"), row)
+                    for row in issues.dropped_span_rows
+                ]
+            )
+        logger.warning(
+            "akosha.otlp_receiver.http_body_ids_dropped spans=%s exemplars=%s",
+            issues.dropped_spans,
+            issues.dropped_exemplars,
+        )
+        message = issues.message
+        if message:
+            existing = str(result.get("error_message") or "")
+            result["error_message"] = f"{existing}; {message}" if existing else message
 
     async def _dlq_insert(
         self,
@@ -612,8 +1030,8 @@ class OTLPReceiver:
                 "reason": error.reason,
                 "field": error.field,
                 "row_json": json.dumps(span, default=str),
-                "trace_id": span.get("trace_id"),
-                "span_id": span.get("span_id"),
+                "trace_id": _dlq_id(span, "trace_id", "traceId"),
+                "span_id": _dlq_id(span, "span_id", "spanId"),
             }
             for error, span in bad
         ]
@@ -641,12 +1059,16 @@ class OTLPReceiver:
     # couple the two paths' futures: a change to the span batch would
     # silently change the metric batch.
 
-    async def _handle_metrics_http(self, body: bytes) -> dict[str, Any]:
-        """Decode an OTLP/HTTP metric protobuf body and run it through the metric batch path.
+    async def _handle_metrics_http(
+        self, body: bytes, content_type: str | None = None
+    ) -> dict[str, Any]:
+        """Decode an OTLP/HTTP metric body and run it through the metric batch path.
 
         The twin of :meth:`_handle_http` for ``/v1/metrics``: an
-        undecodable body returns the same counts-with-zero-rejected shape
-        as an empty export, and the producer's bug is counted rather than
+        ``application/json`` body goes through the same OTLP/JSON translator
+        (``# req: REQ-SPLITRAIL-001``), any other content type is parsed as
+        protobuf. An undecodable body returns the same counts-with-zero-rejected
+        shape as an empty export, and the producer's bug is counted rather than
         answered with 4xx so it does not retry a payload that can never
         parse.
         """
@@ -655,10 +1077,26 @@ class OTLPReceiver:
         )
 
         request = metrics_service_pb2.ExportMetricsServiceRequest()
+        issues = _JsonDecodeIssues()
         try:
-            request.ParseFromString(body)
-        except DecodeError:
-            logger.warning("akosha.otlp_metrics.http_body_undecodable bytes=%s", len(body))
+            if _is_json_content_type(content_type):
+                async with self._json_decode_slot():
+                    payload = await asyncio.to_thread(_decode_otlp_json_body, body)
+                    issues = await asyncio.to_thread(
+                        _translate_otlp_json,
+                        request,
+                        payload,
+                        self.MAX_BATCH_SIZE,
+                        "metrics",
+                    )
+            else:
+                request.ParseFromString(body)
+        except _UNDECODABLE_ERRORS as exc:
+            logger.warning(
+                "akosha.otlp_receiver.http_body_undecodable signal=metrics bytes=%s exc=%s",
+                len(body),
+                exc,
+            )
             otlp_metrics.http_body_undecodable_total.inc()
             return {
                 "received": 0,
@@ -666,9 +1104,14 @@ class OTLPReceiver:
                 "deduped": 0,
                 "rejected": 0,
                 "exported": 0,
-                "error_message": "",
+                "error_message": f"undecodable request body: {exc}",
             }
-        return await self._handle_metrics_batch(request)
+        if issues.oversized_items:
+            return self._reject_oversized_points(issues.oversized_items)
+        result = await self._handle_metrics_batch(request)
+        if issues.dropped_spans or issues.dropped_exemplars:
+            await self._record_json_issues(result, issues)
+        return result
 
     async def _handle_metrics_batch(self, request: Any) -> dict[str, Any]:
         """Validate, persist, and expose every data point in an export.
@@ -701,6 +1144,8 @@ class OTLPReceiver:
         except Exception:
             logger.exception("akosha.otlp_metrics.extract_failed")
             points = []
+        if len(points) > self.MAX_BATCH_SIZE:
+            return self._reject_oversized_points(len(points))
         self.metrics_batches_total += 1
         self.metrics_cycles_total += 1
         self.metrics_received_total += len(points)
@@ -735,14 +1180,15 @@ class OTLPReceiver:
         # Tally by field before incrementing, for the same reason the span
         # path does: "139 rejected" is unactionable, and the hot store is
         # :memory: so the DLQ table cannot be queried from outside.
-        for field, count in _count_by_field(bad).items():
+        by_field = _count_by_field(bad)
+        for field, count in by_field.items():
             otlp_metrics.metrics_rejected_total.labels(field=field).inc(count)
         for reason, count in self._dropped_since(dropped_before).items():
             otlp_metrics.metrics_exposure_dropped_total.labels(reason=reason).inc(count)
         if bad:
             problems.append(
                 f"{len(bad)} data point(s) rejected: "
-                + ", ".join(f"{field}x{count}" for field, count in _count_by_field(bad).items())
+                + ", ".join(f"{field}x{count}" for field, count in by_field.items())
             )
         return {
             "received": len(points),
@@ -1397,6 +1843,30 @@ class _MetricsServiceServicer:
 # ── helpers ──────────────────────────────────────────────────────────────
 
 
+def _normalize_row_columns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give every row the union of the batch's column keys.
+
+    ``HotStore.insert_spans_substrate`` names its INSERT columns from the
+    FIRST row's keys. Splitrail's batches lead with an ``invoke_agent`` span
+    that carries no model/provider columns while its ``chat`` children do,
+    so without unioning the model columns the later rows would silently
+    lose those values. Absent columns are filled with ``None``; the store's
+    ``row.get(column)`` reads them back as NULL rather than omitting the
+    column from the INSERT entirely.
+
+    Batches whose rows already share the first row's key set take a fast
+    path and return unchanged: rebuilding every dict is pure allocation on
+    the common homogeneous batch.
+    """
+    if not rows:
+        return rows
+    first_keys = rows[0].keys()
+    if all(row.keys() == first_keys for row in rows[1:]):
+        return rows
+    columns = sorted({column for row in rows for column in row})
+    return [{column: row.get(column) for column in columns} for row in rows]
+
+
 def _count_by_field(
     bad: list[tuple[RowValidationError, dict[str, Any]]],
 ) -> dict[str, int]:
@@ -1411,6 +1881,453 @@ def _count_by_field(
         key = error.field or "unknown"
         counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+# ── OTLP/HTTP JSON translation (# req: REQ-SPLITRAIL-001) ────────────────
+
+
+def _is_json_content_type(content_type: str | None) -> bool:
+    """Whether a Content-Type header selects the OTLP/HTTP JSON decoder.
+
+    Parameters such as ``; charset=utf-8`` are ignored: only the media type
+    selects the decoder. An absent or unknown media type returns False so
+    the existing protobuf path is the default.
+    """
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type == _JSON_MEDIA_TYPE
+
+
+def _body_cap_for(content_type: str | None) -> int:
+    """Byte cap for a request body: JSON is capped lower than protobuf.
+
+    ``json.loads`` expands the input roughly 7-10x into Python objects, so the
+    16 MiB protobuf cap would let one JSON export allocate >100 MiB before the
+    batch-size check rejects it. ``MAX_HTTP_BODY_BYTES`` still wins when it is
+    lowered below the JSON cap (tests, or a tighter operator setting).
+    """
+    if _is_json_content_type(content_type):
+        return min(MAX_HTTP_BODY_BYTES, MAX_JSON_BODY_BYTES)
+    return MAX_HTTP_BODY_BYTES
+
+
+def _decode_content_encoding(body: bytes, content_encoding: str | None) -> bytes | None:
+    """Undo an OTLP/HTTP ``Content-Encoding`` and enforce the body cap.
+
+    OTLP/HTTP permits gzip-compressed requests. Returns ``body`` unchanged
+    for an absent/identity encoding, the decompressed bytes for gzip, and
+    ``None`` when the decompressed payload exceeds ``MAX_HTTP_BODY_BYTES``
+    (a gzip bomb must hit the same cap as an uncompressed body). An
+    unsupported or corrupt encoding raises ``ValueError`` so the route can
+    report it as undecodable rather than letting it fail as a 500.
+    """
+    if not content_encoding:
+        return body
+    encoding = content_encoding.strip().lower()
+    if encoding in ("", "identity"):
+        return body
+    if encoding not in ("gzip", "x-gzip"):
+        raise ValueError(f"unsupported Content-Encoding {encoding!r}")
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        decoded = decompressor.decompress(body, MAX_HTTP_BODY_BYTES + 1)
+        if len(decoded) > MAX_HTTP_BODY_BYTES or decompressor.unconsumed_tail:
+            logger.warning(
+                "akosha.otlp_receiver.http_body_too_large encoding=gzip bytes>%s",
+                MAX_HTTP_BODY_BYTES,
+            )
+            return None
+        decoded += decompressor.flush()
+    except zlib.error as exc:
+        raise ValueError(f"invalid gzip body: {exc}") from exc
+    if len(decoded) > MAX_HTTP_BODY_BYTES:
+        logger.warning(
+            "akosha.otlp_receiver.http_body_too_large encoding=gzip bytes=%s", len(decoded)
+        )
+        return None
+    if not decompressor.eof:
+        raise ValueError("truncated gzip body")
+    return decoded
+
+
+def _decode_otlp_json_body(body: bytes) -> dict[str, Any]:
+    """Decode an OTLP/HTTP JSON body into its top-level object.
+
+    Only this step's failures become ``_UndecodableBody``; the ID walk and
+    ``ParseDict`` run in :func:`_translate_otlp_json`, so a sanitizer bug
+    propagates instead of being reported as a producer's bad JSON.
+    """
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+        raise _UndecodableBody(str(exc)) from exc
+    if not isinstance(payload, dict):
+        raise _UndecodableBody("OTLP/JSON body must be a JSON object")
+    return payload
+
+
+def _translate_otlp_json(
+    request: Any,
+    payload: dict[str, Any],
+    max_batch_size: int = OTLPReceiver.MAX_BATCH_SIZE,
+    signal: Literal["traces", "metrics"] = "traces",
+) -> _JsonDecodeIssues:
+    """Translate a decoded OTLP/JSON payload into ``request``.
+
+    OTLP/JSON writes trace and span IDs as hex strings while protobuf's JSON
+    mapping treats bytes fields as base64, so IDs are rewritten in place
+    before ``ParseDict`` runs (a 32-char hex traceId is valid base64 and would
+    otherwise decode to the wrong 24 bytes without an error). ``ParseDict``
+    runs with its default strict field handling, so a renamed/misspelled field
+    or a wrong-signal payload fails decode and is counted rather than parsing
+    to an empty 200.
+
+    Dispatches on ``signal`` so a trace export counts and sanitizes only the
+    span containers and a metrics export only the metric containers -- one
+    count and one sanitize pass per request rather than both.
+
+    The decoded span/point count is checked against ``max_batch_size`` before
+    any walk or ``ParseDict``: the body-byte cap alone lets a multi-megabyte
+    JSON payload hold 10k+ spans. An over-cap batch is returned as
+    ``oversized_items`` (the caller reports the decoded count as rejected)
+    rather than raised as undecodable.
+
+    Malformed IDs, and IDs that survive ``ParseDict`` at the wrong byte
+    length, drop only their span (or metric exemplar); valid rows still land
+    and the returned issues feed ``partial_success``/``error_message`` and
+    the DLQ.
+    """
+    decoded_items = _count_metric_points(payload) if signal == "metrics" else _count_spans(payload)
+    if decoded_items > max_batch_size:
+        return _JsonDecodeIssues(oversized_items=decoded_items)
+    dropped_rows: list[dict[str, Any]] = []
+    dropped_spans = 0
+    dropped_exemplars = 0
+    try:
+        if signal == "metrics":
+            dropped_exemplars = _sanitize_metric_exemplars(payload)
+        else:
+            dropped_spans = _sanitize_spans(payload, dropped_rows)
+    except RecursionError as exc:
+        raise _UndecodableBody(str(exc)) from exc
+    try:
+        json_format.ParseDict(payload, request)
+    except (json_format.ParseError, ValueError, TypeError, RecursionError) as exc:
+        raise _UndecodableBody(str(exc)) from exc
+    proto_rows, proto_exemplars = _drop_invalid_proto_ids(request)
+    return _JsonDecodeIssues(
+        dropped_spans=dropped_spans + len(proto_rows),
+        dropped_exemplars=dropped_exemplars + proto_exemplars,
+        dropped_span_rows=tuple(dropped_rows) + tuple(proto_rows),
+    )
+
+
+def _convert_ids_in_place(
+    node: Any,
+    undo: list[tuple[dict[str, Any], str, Any]] | None = None,
+) -> bool:
+    """Rewrite OTLP/JSON hex IDs to base64 in place; False if any is malformed.
+
+    Traverses dicts and lists without copying the parsed document. Both
+    camelCase and snake_case ID field names are recognised. When ``undo`` is
+    supplied every rewrite is recorded so a dropped span can restore the
+    producer's original hex IDs -- including IDs nested in ``links`` -- before
+    the row reaches the DLQ.
+    """
+    if isinstance(node, list):
+        valid = True
+        for item in node:
+            if isinstance(item, (dict, list)) and not _convert_ids_in_place(item, undo):
+                valid = False
+        return valid
+    if not isinstance(node, dict):
+        return True
+    valid = True
+    for key, item in node.items():
+        expected = _OTLP_JSON_ID_FIELDS.get(key)
+        if expected is not None and isinstance(item, str):
+            try:
+                converted = _hex_id_to_base64(key, item, expected)
+            except ValueError:
+                valid = False
+            else:
+                if undo is not None:
+                    undo.append((node, key, item))
+                node[key] = converted
+        elif isinstance(item, (dict, list)) and not _convert_ids_in_place(item, undo):
+            valid = False
+    return valid
+
+
+def _list_field(mapping: dict[str, Any], camel: str, snake: str) -> list[Any]:
+    """Return a list at either the camelCase or snake_case field name."""
+    for key in (camel, snake):
+        value = mapping.get(key)
+        if isinstance(value, list):
+            return value
+    return []
+
+
+#: Field-name pairs for the scope containers: the current name and the
+#: deprecated instrumentation-library name older OTLP encoders still emit.
+_SPAN_SCOPE_KEYS: tuple[tuple[str, str], ...] = (
+    ("scopeSpans", "scope_spans"),
+    ("instrumentationLibrarySpans", "instrumentation_library_spans"),
+)
+_METRIC_SCOPE_KEYS: tuple[tuple[str, str], ...] = (
+    ("scopeMetrics", "scope_metrics"),
+    ("instrumentationLibraryMetrics", "instrumentation_library_metrics"),
+)
+
+
+def _scope_containers(
+    resource: dict[str, Any], keys: tuple[tuple[str, str], ...]
+) -> list[dict[str, Any]]:
+    """Return every scope container dict on a resource, current and legacy."""
+    containers: list[dict[str, Any]] = []
+    for camel, snake in keys:
+        containers.extend(
+            item for item in _list_field(resource, camel, snake) if isinstance(item, dict)
+        )
+    return containers
+
+
+def _count_spans(payload: dict[str, Any]) -> int:
+    """Count span dicts in a decoded payload before any walk."""
+    total = 0
+    for resource_spans in _list_field(payload, "resourceSpans", "resource_spans"):
+        if not isinstance(resource_spans, dict):
+            continue
+        for scope_spans in _scope_containers(resource_spans, _SPAN_SCOPE_KEYS):
+            spans = scope_spans.get("spans")
+            if isinstance(spans, list):
+                total += len(spans)
+    return total
+
+
+def _count_metric_points(payload: dict[str, Any]) -> int:
+    """Count metric data-point dicts in a decoded payload before any walk."""
+    total = 0
+    for resource_metrics in _list_field(payload, "resourceMetrics", "resource_metrics"):
+        if not isinstance(resource_metrics, dict):
+            continue
+        for scope_metrics in _scope_containers(resource_metrics, _METRIC_SCOPE_KEYS):
+            metrics = scope_metrics.get("metrics")
+            if not isinstance(metrics, list):
+                continue
+            for metric in metrics:
+                if not isinstance(metric, dict):
+                    continue
+                for key in _METRIC_DATA_KEYS:
+                    container = metric.get(key)
+                    if isinstance(container, dict):
+                        total += len(_list_field(container, "dataPoints", "data_points"))
+    return total
+
+
+def _sanitize_spans(payload: dict[str, Any], dropped_rows: list[dict[str, Any]]) -> int:
+    """Drop spans with malformed IDs; collect their rows for the DLQ."""
+    dropped = 0
+    for resource_spans in _list_field(payload, "resourceSpans", "resource_spans"):
+        if not isinstance(resource_spans, dict):
+            continue
+        for scope_spans in _scope_containers(resource_spans, _SPAN_SCOPE_KEYS):
+            dropped += _sanitize_span_list(scope_spans, dropped_rows)
+    return dropped
+
+
+def _sanitize_span_list(scope_spans: dict[str, Any], dropped_rows: list[dict[str, Any]]) -> int:
+    spans = scope_spans.get("spans")
+    if not isinstance(spans, list):
+        return 0
+    kept: list[Any] = []
+    dropped = 0
+    for span in spans:
+        if not isinstance(span, dict):
+            dropped += 1
+            dropped_rows.append({"raw_span": span})
+            continue
+        undo: list[tuple[dict[str, Any], str, Any]] = []
+        if _convert_ids_in_place(span, undo):
+            kept.append(span)
+            continue
+        dropped += 1
+        # Restore every ID the sanitizer rewrote before it failed -- top-level
+        # and nested links[] alike: the DLQ row must preserve what the
+        # producer actually sent (hex), not partially-converted base64 values.
+        for mapping, key, original in reversed(undo):
+            mapping[key] = original
+        dropped_rows.append(span)
+    scope_spans["spans"] = kept
+    return dropped
+
+
+def _sanitize_metric_exemplars(payload: dict[str, Any]) -> int:
+    """Drop metric exemplars with malformed IDs; return how many were removed."""
+    dropped = 0
+    for resource_metrics in _list_field(payload, "resourceMetrics", "resource_metrics"):
+        if not isinstance(resource_metrics, dict):
+            continue
+        for scope_metrics in _scope_containers(resource_metrics, _METRIC_SCOPE_KEYS):
+            metrics = scope_metrics.get("metrics")
+            if isinstance(metrics, list):
+                dropped += _sanitize_metrics_list(metrics)
+    return dropped
+
+
+def _sanitize_metrics_list(metrics: list[Any]) -> int:
+    dropped = 0
+    for metric in metrics:
+        if not isinstance(metric, dict):
+            continue
+        for key in _METRIC_DATA_KEYS:
+            container = metric.get(key)
+            if isinstance(container, dict):
+                dropped += _sanitize_data_points(container)
+    return dropped
+
+
+def _sanitize_data_points(container: dict[str, Any]) -> int:
+    dropped = 0
+    for point in _list_field(container, "dataPoints", "data_points"):
+        if isinstance(point, dict):
+            dropped += _sanitize_exemplar_list(point)
+    return dropped
+
+
+def _sanitize_exemplar_list(point: dict[str, Any]) -> int:
+    exemplars = point.get("exemplars")
+    if not isinstance(exemplars, list):
+        return 0
+    kept: list[Any] = []
+    dropped = 0
+    for exemplar in exemplars:
+        if isinstance(exemplar, dict) and _convert_ids_in_place(exemplar):
+            kept.append(exemplar)
+        else:
+            dropped += 1
+    point["exemplars"] = kept
+    return dropped
+
+
+def _valid_id_length(raw: bytes, expected: int) -> bool:
+    """OTLP IDs are zero (unset) or exactly ``expected`` bytes long."""
+    return len(raw) in (0, expected)
+
+
+def _drop_invalid_proto_ids(request: Any) -> tuple[list[dict[str, Any]], int]:
+    """Drop post-``ParseDict`` spans/exemplars whose IDs have the wrong length.
+
+    Hex OTLP/JSON IDs that miss the pre-parse sanitizer are read by
+    ``ParseDict`` as base64 and silently become the wrong number of bytes
+    (e.g. a 32-char hex traceId becomes 24 bytes). Protobuf does not validate
+    bytes-field lengths, so this checks the decoded lengths on the parsed
+    message and removes invalid entries rather than letting a malformed ID
+    land as a 24-byte ``trace_id``.
+
+    Returns ``(dropped_span_rows, dropped_exemplar_count)`` so spans can be
+    DLQ'd like pre-parse drops.
+    """
+    rows: list[dict[str, Any]] = []
+    for resource_spans in getattr(request, "resource_spans", None) or []:
+        for scope_spans in _proto_scope_containers(
+            resource_spans, "scope_spans", "instrumentation_library_spans"
+        ):
+            spans = getattr(scope_spans, "spans", None)
+            if spans is None:
+                continue
+            for index in range(len(spans) - 1, -1, -1):
+                span = spans[index]
+                if _valid_id_length(span.trace_id, 16) and _valid_id_length(span.span_id, 8):
+                    continue
+                row = json_format.MessageToDict(span)
+                # Correlation columns: MessageToDict emits camelCase and
+                # base64 bytes; carry the hex IDs where _dlq_insert reads them.
+                row["trace_id"] = _hex(span.trace_id)
+                row["span_id"] = _hex(span.span_id)
+                rows.append(row)
+                del spans[index]
+    exemplars = 0
+    for resource_metrics in getattr(request, "resource_metrics", None) or []:
+        for scope_metrics in _proto_scope_containers(
+            resource_metrics, "scope_metrics", "instrumentation_library_metrics"
+        ):
+            for metric in getattr(scope_metrics, "metrics", None) or []:
+                kind = metric.WhichOneof("data")
+                container = getattr(metric, kind) if kind else None
+                if container is None:
+                    continue
+                for point in getattr(container, "data_points", None) or []:
+                    point_exemplars = getattr(point, "exemplars", None)
+                    if point_exemplars is None:
+                        continue
+                    for index in range(len(point_exemplars) - 1, -1, -1):
+                        exemplar = point_exemplars[index]
+                        if _valid_id_length(exemplar.trace_id, 16) and _valid_id_length(
+                            exemplar.span_id, 8
+                        ):
+                            continue
+                        del point_exemplars[index]
+                        exemplars += 1
+    return (rows, exemplars)
+
+
+def _proto_scope_containers(resource: Any, modern: str, legacy: str) -> list[Any]:
+    """Every scope container on a parsed resource, current and deprecated."""
+    containers = list(getattr(resource, modern, None) or [])
+    containers.extend(getattr(resource, legacy, None) or [])
+    return containers
+
+
+def _hex_id_to_base64(field: str, value: str, expected_chars: int) -> str:
+    """Validate one hex OTLP/JSON ID and return its base64 encoding.
+
+    Strict: exact length, ASCII hex characters only (no embedded whitespace),
+    and the decoded byte count must equal ``expected_chars // 2``. ``len``
+    plus ``bytes.fromhex`` alone accepts a 32-char string with spaces and
+    yields a short trace ID.
+    """
+    if value == "":
+        return ""
+    if len(value) != expected_chars:
+        raise ValueError(f"{field} must be {expected_chars} hex characters, got {len(value)}")
+    if _HEX_ID_RE.fullmatch(value) is None:
+        raise ValueError(f"{field} is not valid hex: {value!r}")
+    raw = bytes.fromhex(value)
+    if len(raw) * 2 != expected_chars:
+        raise ValueError(f"{field} decoded to {len(raw)} bytes, expected {expected_chars // 2}")
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _trace_export_response(result: dict[str, Any]) -> Any:
+    """Build the ``ExportTraceServiceResponse`` for a trace batch result.
+
+    ``partial_success`` is set only when something was rejected or the
+    substrate write failed, matching ``_metrics_export_response``: a clean
+    export serializes to the empty message (b"" protobuf, ``{}`` JSON).
+    """
+    from opentelemetry.proto.collector.trace.v1 import (
+        trace_service_pb2,
+    )
+
+    response = trace_service_pb2.ExportTraceServiceResponse()
+    rejected = int(result.get("rejected", 0))
+    message = str(result.get("error_message") or "")
+    if rejected or message:
+        response.partial_success.rejected_spans = rejected
+        response.partial_success.error_message = message
+    return response
+
+
+def _export_response_json(response: Any) -> bytes:
+    """Serialize an OTLP export response message as OTLP/JSON bytes.
+
+    ``MessageToDict`` omits unset fields, so a clean export is ``{}`` — the
+    spec's success shape. Int64 counts become strings, the canonical
+    OTLP/JSON encoding for 64-bit integers.
+    """
+    return json.dumps(json_format.MessageToDict(response)).encode("utf-8")
 
 
 # ── metric helpers (plan Phase 2) ─────────────────────────────────────────
@@ -1459,7 +2376,9 @@ def _extract_metric_points(request: Any) -> list[dict[str, Any]]:
         }
         service_name = str(resource_attrs.get("service.name") or "")
         service_namespace = str(resource_attrs.get("service.namespace") or "")
-        for scope_metrics in getattr(resource_metrics, "scope_metrics", None) or []:
+        for scope_metrics in _proto_scope_containers(
+            resource_metrics, "scope_metrics", "instrumentation_library_metrics"
+        ):
             scope = getattr(scope_metrics, "scope", None)
             scope_name = str(getattr(scope, "name", "") or "")
             scope_version = str(getattr(scope, "version", "") or "")
@@ -1905,7 +2824,9 @@ def _extract_spans(batch: Any) -> list[dict[str, Any]]:
             _attr_key(a): _attr_value(a)
             for a in getattr(resource_spans.resource, "attributes", None) or []
         }
-        for scope_spans in getattr(resource_spans, "scope_spans", None) or []:
+        for scope_spans in _proto_scope_containers(
+            resource_spans, "scope_spans", "instrumentation_library_spans"
+        ):
             for span in getattr(scope_spans, "spans", None) or []:
                 try:
                     rows.append(_proto_to_dict(span, resource_attrs))
@@ -1943,6 +2864,21 @@ def _unrenderable_row(span: Any, exc: Exception) -> dict[str, Any]:
         "events": "[]",
         "_render_error": f"{type(exc).__name__}: {exc}",
     }
+
+
+def _as_cost(value: Any) -> float | None:
+    """Coerce a cost attribute to a finite, non-negative float, or ``None``.
+
+    Rejects bools, strings, NaN, infinities and negatives: the cost column
+    is a NUMERIC, and a silently-accepted ``"0.01"`` or ``nan`` would hide a
+    producer bug behind a value no aggregate can reason about.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    cost = float(value)
+    if not math.isfinite(cost) or cost < 0:
+        return None
+    return cost
 
 
 def _proto_to_dict(span: Any, resource_attrs: dict[str, str]) -> dict[str, Any]:
@@ -2013,7 +2949,13 @@ def _proto_to_dict(span: Any, resource_attrs: dict[str, str]) -> dict[str, Any]:
         if value is not None:
             row[column] = value
             has_gen_ai = True
-    cost = attrs.get("gen_ai.usage.cost")
+    # Cost: `gen_ai.usage.cost` wins when present and valid; Splitrail emits
+    # `splitrail.cost.usd` instead (and omits it at $0). Both go through
+    # `_as_cost` so a NaN/inf/negative/string value is ignored rather than
+    # written into the NUMERIC column. (# req: REQ-SPLITRAIL-002)
+    cost = _as_cost(attrs.get("gen_ai.usage.cost"))
+    if cost is None:
+        cost = _as_cost(attrs.get("splitrail.cost.usd"))
     if cost is not None:
         row["gen_ai_usage_cost"] = cost
         has_gen_ai = True
@@ -2044,6 +2986,10 @@ def _proto_to_dict(span: Any, resource_attrs: dict[str, str]) -> dict[str, Any]:
     row["service_namespace"] = resource_attrs.get("service.namespace") or attrs.get(
         "service.namespace"
     )
+    # No Splitrail namespace default here: this shared mapping cannot see the
+    # receiver's ResourceAttributeValidator allowlist, and inventing a
+    # namespace here would bypass that gate. ``_handle_batch`` applies the
+    # default only when the validator's allowlist admits it.
     if row["service_name"] is None:
         del row["service_name"]
     if row["service_namespace"] is None:
@@ -2052,6 +2998,25 @@ def _proto_to_dict(span: Any, resource_attrs: dict[str, str]) -> dict[str, Any]:
         "deployment.environment"
     )
     return row
+
+
+def _dlq_id(span: dict[str, Any], snake: str, camel: str) -> str | None:
+    """Read a DLQ correlation ID from snake_case or OTLP/JSON camelCase.
+
+    Rows reaching ``_dlq_insert`` are either substrate rows (snake_case),
+    raw OTLP/JSON spans (``traceId``/``spanId``), or ``MessageToDict``
+    output (camelCase). Returning ``None`` for an absent or non-string
+    value keeps the nullable column honest instead of writing ``None`` as
+    text or crashing on the dict lookup.
+    """
+    value = span.get(snake)
+    if value is None:
+        value = span.get(camel)
+    if isinstance(value, bytes):
+        return value.hex() or None
+    if isinstance(value, str):
+        return value or None
+    return None
 
 
 def _hex(value: Any) -> str | None:

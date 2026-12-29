@@ -1,0 +1,27 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "splitrail"}}
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {"name": "splitrail", "version": "3.13.3"},
+          "spans": [
+            {
+              "traceId": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+              "spanId": "2222222222222222",
+              "name": "chat MiniMax-M3.1-Flash",
+              "kind": 3,
+              "startTimeUnixNano": "1798422708081000000",
+              "endTimeUnixNano": "1798422708682000000",
+              "attributes": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

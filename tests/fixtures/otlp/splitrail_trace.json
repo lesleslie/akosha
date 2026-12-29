@@ -1,0 +1,76 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "splitrail"}},
+          {"key": "service.version", "value": {"stringValue": "3.13.3"}},
+          {"key": "telemetry.sdk.name", "value": {"stringValue": "splitrail"}},
+          {"key": "telemetry.sdk.language", "value": {"stringValue": "rust"}},
+          {"key": "telemetry.sdk.version", "value": {"stringValue": "3.13.3"}}
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {"name": "splitrail", "version": "3.13.3"},
+          "spans": [
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "1111111111111111",
+              "name": "invoke_agent Claude Code",
+              "kind": 3,
+              "startTimeUnixNano": "1798422693968000000",
+              "endTimeUnixNano": "1798422991391000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "invoke_agent"}},
+                {"key": "gen_ai.agent.name", "value": {"stringValue": "Claude Code"}},
+                {"key": "splitrail.analyzer", "value": {"stringValue": "Claude Code"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "1200"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "300"}},
+                {"key": "splitrail.cost.usd", "value": {"doubleValue": 0.012345}}
+              ]
+            },
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "2222222222222222",
+              "parentSpanId": "1111111111111111",
+              "name": "chat MiniMax-M3.1-Flash",
+              "kind": 3,
+              "startTimeUnixNano": "1798422708081000000",
+              "endTimeUnixNano": "1798422708682000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "splitrail.analyzer", "value": {"stringValue": "Claude Code"}},
+                {"key": "gen_ai.provider.name", "value": {"stringValue": "minimax"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "MiniMax-M3.1-Flash"}},
+                {"key": "gen_ai.response.model", "value": {"stringValue": "MiniMax-M3.1-Flash"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "1000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "250"}},
+                {"key": "gen_ai.usage.cache_read.input_tokens", "value": {"intValue": "500"}},
+                {"key": "splitrail.cost.usd", "value": {"doubleValue": 0.0105}}
+              ]
+            },
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "3333333333333333",
+              "parentSpanId": "1111111111111111",
+              "name": "chat MiniMax-M3",
+              "kind": 3,
+              "startTimeUnixNano": "1798422709000000000",
+              "endTimeUnixNano": "1798422709500000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "splitrail.analyzer", "value": {"stringValue": "Claude Code"}},
+                {"key": "gen_ai.provider.name", "value": {"stringValue": "minimax"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "MiniMax-M3"}},
+                {"key": "gen_ai.response.model", "value": {"stringValue": "MiniMax-M3"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "75"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "40"}}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

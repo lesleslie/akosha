@@ -66,7 +66,10 @@ spans_rejected_total: Counter = Counter(
         "queryable from outside the process -- this label is the only way to "
         "see WHY rows were quarantined. Sum it for a total: "
         "sum(akosha_otlp_spans_rejected_total). Cardinality is bounded -- "
-        "field names come from REQUIRED_FIELDS / ENUM_FIELDS, not values."
+        "field names come from REQUIRED_FIELDS / ENUM_FIELDS plus the "
+        "structural labels 'span' (unrenderable/malformed JSON span), "
+        "'attributes' (unserializable) and 'batch_size' (an entire export "
+        "rejected for exceeding MAX_BATCH_SIZE), never from values."
     ),
     labelnames=["field"],
     registry=_REGISTRY,
@@ -90,9 +93,22 @@ dlq_insert_failed_total: Counter = Counter(
 http_body_undecodable_total: Counter = Counter(
     name="akosha_otlp_http_body_undecodable_total",
     documentation=(
-        "HTTP requests whose body failed protobuf decode. A non-zero rate "
-        "means something is POSTing malformed or JSON bodies to /v1/traces "
-        "or /v1/metrics, not OTLP protobuf."
+        "HTTP requests whose body failed decode (protobuf or OTLP/HTTP JSON), "
+        "or whose Content-Encoding was unsupported/corrupt, shared by "
+        "/v1/traces and /v1/metrics. A non-zero rate means something is "
+        "POSTing malformed bodies, or JSON with a non-JSON Content-Type."
+    ),
+    registry=_REGISTRY,
+)
+
+http_body_exemplars_dropped_total: Counter = Counter(
+    name="akosha_otlp_http_body_exemplars_dropped_total",
+    documentation=(
+        "OTLP/HTTP JSON metric exemplars dropped because their trace/span ID "
+        "was malformed or decoded to the wrong byte length. The data point "
+        "still lands; only the exemplar is lost. The dropped exemplar has no "
+        "DLQ row of its own, so this counter is its only durable record "
+        "beside the partial_success error_message."
     ),
     registry=_REGISTRY,
 )
@@ -232,7 +248,8 @@ metrics_rejected_total: Counter = Counter(
         "the span counter is: an unlabelled count is undiagnosable, and "
         "the hot store is :memory: so the DLQ table is not queryable from "
         "outside the process. Cardinality is bounded -- the labels are "
-        "field names, not values. Sum it for a total: "
+        "field names (plus 'batch_size' for an over-cap export), not values. "
+        "Sum it for a total: "
         "sum(akosha_otlp_metrics_rejected_total)."
     ),
     labelnames=["field"],

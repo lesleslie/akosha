@@ -1,0 +1,47 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "splitrail"}},
+          {"key": "telemetry.sdk.name", "value": {"stringValue": "splitrail"}}
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {"name": "splitrail", "version": "3.13.3"},
+          "metrics": [
+            {
+              "name": "gen_ai.client.token.usage",
+              "unit": "{token}",
+              "histogram": {
+                "aggregationTemporality": 2,
+                "dataPoints": [
+                  {
+                    "attributes": [
+                      {"key": "gen_ai.token.type", "value": {"stringValue": "input"}}
+                    ],
+                    "startTimeUnixNano": "1798547364006358999",
+                    "timeUnixNano": "1798547364006359000",
+                    "count": "1",
+                    "sum": 42.0,
+                    "bucketCounts": ["0", "1"],
+                    "explicitBounds": [100.0],
+                    "exemplars": [
+                      {
+                        "timeUnixNano": "1798547364006359000",
+                        "asDouble": 42.0,
+                        "traceId": "0123456789abcdef0123456789abcdef",
+                        "spanId": "2222222222222222"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

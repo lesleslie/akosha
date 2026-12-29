@@ -111,3 +111,6 @@ sweep is distinguishable from the substrate's.
 - `mahavishnu/docs/specs/2026-10-19-bodai-substrate-otel-v7.md` §11.1.5
   (sweep failure runbook), §11.4a (operator interface table)
 - `akosha/docs/ops/OTEL_TEMPO_HOOK.md` — the Alloy/Tempo pipeline
+- `mahavishnu/docs/runbooks/SPLITRAIL_AGENT_COST_TELEMETRY.md` — Splitrail
+  agent token/cost telemetry over OTLP/HTTP JSON (`splitrail.cost.usd` →
+  `gen_ai_usage_cost`), backfill/follower workflow and verification queries

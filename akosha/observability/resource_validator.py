@@ -277,6 +277,15 @@ class ResourceAttributeValidator:
 
     # ── public API ───────────────────────────────────────────────────────
 
+    @property
+    def allowed_namespaces(self) -> frozenset[str]:
+        """The allowlist this validator enforces.
+
+        Exposed so the receiver's Splitrail namespace default can be gated
+        on the validator's own allowlist rather than a hardcoded copy.
+        """
+        return self._allowed
+
     def validate(self, row: Mapping[str, Any]) -> ResourceValidationResult:
         """Check one span's resource attributes.
 

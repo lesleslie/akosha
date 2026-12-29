@@ -11,21 +11,33 @@ needs a live listener and lands in the e2e module, which is marked ``slow``.
 
 from __future__ import annotations
 
+import gzip
+import json
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx2 as httpx
 import pytest
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from opentelemetry.proto.common.v1 import common_pb2
 from opentelemetry.proto.resource.v1 import resource_pb2
 from opentelemetry.proto.trace.v1 import trace_pb2
 
+from akosha.observability import otlp_metrics
+from akosha.observability import otlp_receiver as receiver_mod
 from akosha.observability.otlp_receiver import (
     OTLPReceiver,
     RowValidationError,
+    _as_cost,
+    _drop_invalid_proto_ids,
+    _hex_id_to_base64,
+    _normalize_row_columns,
     _TraceServiceServicer,
+    _translate_otlp_json,
 )
+from akosha.observability.resource_validator import ResourceAttributeValidator
 from akosha.storage.hot_store import HotStore
 
 
@@ -70,9 +82,7 @@ def _request(
     """Build a real ``ExportTraceServiceRequest``."""
     resource_attrs = []
     if service_name is not None:
-        resource_attrs.append(
-            common_pb2.KeyValue(key="service.name", value=_sv(service_name))
-        )
+        resource_attrs.append(common_pb2.KeyValue(key="service.name", value=_sv(service_name)))
     if service_namespace is not None:
         resource_attrs.append(
             common_pb2.KeyValue(key="service.namespace", value=_sv(service_namespace))
@@ -113,15 +123,29 @@ def _stored(receiver: OTLPReceiver, sql: str) -> list[tuple[Any, ...]]:
 
 
 def test_a_complete_row_passes(receiver: OTLPReceiver) -> None:
-    assert receiver.pre_validate({"service_name": "m", "service_namespace": "b",
-                                  "span_name": "s", "start_time_unix_nano": 1}) is None
+    assert (
+        receiver.pre_validate(
+            {
+                "service_name": "m",
+                "service_namespace": "b",
+                "span_name": "s",
+                "start_time_unix_nano": 1,
+            }
+        )
+        is None
+    )
 
 
-@pytest.mark.parametrize("missing", ["service_name", "service_namespace",
-                                     "span_name", "start_time_unix_nano"])
+@pytest.mark.parametrize(
+    "missing", ["service_name", "service_namespace", "span_name", "start_time_unix_nano"]
+)
 def test_each_required_field_is_required(receiver: OTLPReceiver, missing: str) -> None:
-    row = {"service_name": "m", "service_namespace": "b",
-           "span_name": "s", "start_time_unix_nano": 1}
+    row = {
+        "service_name": "m",
+        "service_namespace": "b",
+        "span_name": "s",
+        "start_time_unix_nano": 1,
+    }
     del row[missing]
     error = receiver.pre_validate(row)
     assert error is not None
@@ -138,8 +162,9 @@ def test_empty_string_counts_as_absent(receiver: OTLPReceiver) -> None:
     which is exactly what the "unknown" default in the proto mapping exists to
     prevent.
     """
-    error = receiver.pre_validate({"service_name": "", "service_namespace": "b",
-                                   "span_name": "s", "start_time_unix_nano": 1})
+    error = receiver.pre_validate(
+        {"service_name": "", "service_namespace": "b", "span_name": "s", "start_time_unix_nano": 1}
+    )
     assert error is not None
     assert error.field == "service_name"
 
@@ -158,17 +183,28 @@ def test_the_reported_field_is_deterministic(receiver: OTLPReceiver) -> None:
 
 
 def test_an_unknown_status_code_is_rejected(receiver: OTLPReceiver) -> None:
-    error = receiver.pre_validate({"service_name": "m", "service_namespace": "b",
-                                   "span_name": "s", "start_time_unix_nano": 1,
-                                   "status_code": "STATUS_CODE_WEIRD"})
+    error = receiver.pre_validate(
+        {
+            "service_name": "m",
+            "service_namespace": "b",
+            "span_name": "s",
+            "start_time_unix_nano": 1,
+            "status_code": "STATUS_CODE_WEIRD",
+        }
+    )
     assert error is not None
     assert (error.field, error.reason) == ("status_code", "enum")
 
 
 def test_all_three_status_codes_are_accepted(receiver: OTLPReceiver) -> None:
     for code in ("STATUS_CODE_UNSET", "STATUS_CODE_OK", "STATUS_CODE_ERROR"):
-        row = {"service_name": "m", "service_namespace": "b", "span_name": "s",
-               "start_time_unix_nano": 1, "status_code": code}
+        row = {
+            "service_name": "m",
+            "service_namespace": "b",
+            "span_name": "s",
+            "start_time_unix_nano": 1,
+            "status_code": code,
+        }
         assert receiver.pre_validate(row) is None
 
 
@@ -178,15 +214,25 @@ def test_a_null_status_code_is_allowed(receiver: OTLPReceiver) -> None:
     ``status_code`` is nullable in the substrate, and a producer that sends no
     status at all should not have every one of its spans quarantined.
     """
-    row = {"service_name": "m", "service_namespace": "b",
-           "span_name": "s", "start_time_unix_nano": 1}
+    row = {
+        "service_name": "m",
+        "service_namespace": "b",
+        "span_name": "s",
+        "start_time_unix_nano": 1,
+    }
     assert receiver.pre_validate(row) is None
 
 
 def test_unserializable_attributes_are_rejected(receiver: OTLPReceiver) -> None:
-    error = receiver.pre_validate({"service_name": "m", "service_namespace": "b",
-                                   "span_name": "s", "start_time_unix_nano": 1,
-                                   "attributes": {"bad": object()}})
+    error = receiver.pre_validate(
+        {
+            "service_name": "m",
+            "service_namespace": "b",
+            "span_name": "s",
+            "start_time_unix_nano": 1,
+            "attributes": {"bad": object()},
+        }
+    )
     assert error is not None
     assert (error.field, error.reason) == ("attributes", "json")
 
@@ -311,9 +357,7 @@ async def test_the_semconv_dotted_task_class_is_also_accepted(
         ]
     )
     await receiver._handle_batch(request)
-    assert _stored(receiver, "SELECT task_class FROM spans_substrate")[0][0] == (
-        "code_generation"
-    )
+    assert _stored(receiver, "SELECT task_class FROM spans_substrate")[0][0] == ("code_generation")
 
 
 async def test_latency_falls_back_to_the_span_duration_when_unparseable(
@@ -327,14 +371,10 @@ async def test_latency_falls_back_to_the_span_duration_when_unparseable(
     """
     request = _request(
         start=1_000_000_000,
-        span_attrs=[
-            common_pb2.KeyValue(key="duration_ms", value=_sv("not-a-number"))
-        ],
+        span_attrs=[common_pb2.KeyValue(key="duration_ms", value=_sv("not-a-number"))],
     )
     await receiver._handle_batch(request)
-    assert _stored(receiver, "SELECT latency_ms FROM spans_substrate")[0][0] == (
-        pytest.approx(5.0)
-    )
+    assert _stored(receiver, "SELECT latency_ms FROM spans_substrate")[0][0] == (pytest.approx(5.0))
 
 
 async def test_gen_ai_columns_are_promoted_and_flagged(receiver: OTLPReceiver) -> None:
@@ -529,9 +569,7 @@ def _resource_spans(
     if service_name is not None:
         attrs.append(common_pb2.KeyValue(key="service.name", value=_sv(service_name)))
     if service_namespace is not None:
-        attrs.append(
-            common_pb2.KeyValue(key="service.namespace", value=_sv(service_namespace))
-        )
+        attrs.append(common_pb2.KeyValue(key="service.namespace", value=_sv(service_namespace)))
     return trace_pb2.ResourceSpans(
         resource=resource_pb2.Resource(attributes=attrs),
         scope_spans=[
@@ -745,3 +783,755 @@ async def test_row_validation_error_is_hashable() -> None:
     """Used as a metric-label dedup key in PR-A4; frozen dataclass gives it that."""
     error = RowValidationError(field="service_name", reason="not_null")
     assert {error} == {RowValidationError(field="service_name", reason="not_null")}
+
+
+# ── OTLP/HTTP JSON & Splitrail (# req: REQ-SPLITRAIL-001, REQ-SPLITRAIL-002) ──
+
+FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "otlp"
+
+
+def _fixture_bytes(name: str) -> bytes:
+    return (FIXTURES / name).read_bytes()
+
+
+def _undecodable_count() -> float:
+    return otlp_metrics.http_body_undecodable_total._value.get()
+
+
+async def test_splitrail_json_trace_payload_ingests_with_hex_ids_intact(
+    receiver: OTLPReceiver,
+) -> None:
+    """# req: REQ-SPLITRAIL-004
+
+    The fixture is shaped from a real ``splitrail otel export --dry-run``
+    payload: hex trace/span IDs, string int64s, and no service.namespace on
+    the resource. Every span lands, IDs round-trip to 16/8 bytes, and the
+    missing namespace is defaulted to the allowlisted ``cli-tools``.
+    """
+    payload = _fixture_bytes("splitrail_trace.json")
+    source = json.loads(payload)
+    expected_trace = source["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"]
+    result = await receiver._handle_http(payload, "application/json")
+    assert result == {"inserted": 3, "deduped": 0, "rejected": 0, "error_message": ""}
+    assert receiver.rows_rejected_total == 0
+    assert receiver._resource_validator.drift_events_total == 0
+    rows = _stored(
+        receiver,
+        "SELECT trace_id, span_id, parent_span_id, service_name, service_namespace "
+        "FROM spans_substrate",
+    )
+    assert len(rows) == 3
+    for trace_id, span_id, parent_span_id, service_name, service_namespace in rows:
+        assert trace_id == expected_trace
+        assert len(bytes.fromhex(trace_id)) == 16
+        assert len(bytes.fromhex(span_id)) == 8
+        assert parent_span_id is None or len(bytes.fromhex(parent_span_id)) == 8
+        assert service_name == "splitrail"
+        assert service_namespace == "cli-tools"
+    ordered = _stored(
+        receiver,
+        "SELECT span_name, gen_ai_usage_cost, gen_ai_usage_input_tokens, "
+        "gen_ai_request_model, has_gen_ai_attrs FROM spans_substrate "
+        "ORDER BY start_time_unix_nano",
+    )
+    assert ordered[0][0] == "invoke_agent Claude Code"
+    assert float(ordered[0][1]) == pytest.approx(0.012345)
+    assert ordered[0][4] is True
+    assert ordered[1][0] == "chat MiniMax-M3.1-Flash"
+    assert float(ordered[1][1]) == pytest.approx(0.0105)
+    assert ordered[1][2] == 1000
+    assert ordered[1][3] == "MiniMax-M3.1-Flash"
+    assert ordered[1][4] is True
+    assert ordered[2][0] == "chat MiniMax-M3"
+    assert ordered[2][1] is None
+    assert ordered[2][4] is True
+    leaf_chat = _stored(
+        receiver,
+        "SELECT count(*) FROM spans_substrate "
+        "WHERE json_extract_string(attributes, '$.\"gen_ai.operation.name\"') = 'chat'",
+    )
+    assert leaf_chat == [(2,)]
+
+
+async def test_otlp_json_content_type_with_charset_is_accepted(
+    receiver: OTLPReceiver,
+) -> None:
+    result = await receiver._handle_http(
+        _fixture_bytes("splitrail_trace.json"), "application/json; charset=utf-8"
+    )
+    assert result["inserted"] == 3
+
+
+async def test_unknown_content_type_still_decodes_protobuf(receiver: OTLPReceiver) -> None:
+    result = await receiver._handle_http(_request().SerializeToString(), "application/octet-stream")
+    assert result["inserted"] == 1
+
+
+async def test_malformed_json_body_counts_as_undecodable(receiver: OTLPReceiver) -> None:
+    before = _undecodable_count()
+    result = await receiver._handle_http(b"{not json", "application/json")
+    assert result["inserted"] == result["deduped"] == result["rejected"] == 0
+    assert "undecodable request body" in result["error_message"]
+    assert _undecodable_count() == before + 1
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _fixture_bytes("splitrail_malformed_hex.json"),
+        _fixture_bytes("splitrail_trace.json").replace(
+            b"0123456789abcdef0123456789abcdef", b"0123"
+        ),
+    ],
+    ids=["non-hex", "wrong-length"],
+)
+async def test_malformed_hex_ids_drop_bad_spans_not_the_whole_body(
+    receiver: OTLPReceiver, payload: bytes
+) -> None:
+    before = _undecodable_count()
+    result = await receiver._handle_http(payload, "application/json")
+    assert result["inserted"] == 0
+    assert result["rejected"] >= 1
+    assert "malformed trace/span ID" in result["error_message"]
+    assert _undecodable_count() == before
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+
+
+async def test_malformed_span_id_drops_only_that_span(receiver: OTLPReceiver) -> None:
+    payload = json.loads(_fixture_bytes("splitrail_trace.json"))
+    payload["resourceSpans"][0]["scopeSpans"][0]["spans"][2]["traceId"] = (
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    )
+    before = _undecodable_count()
+    received_before = otlp_metrics.spans_received_total._value.get()
+    rejected_before = otlp_metrics.spans_rejected_total.labels(field="span")._value.get()
+    result = await receiver._handle_http(json.dumps(payload).encode(), "application/json")
+    assert result == {
+        "inserted": 2,
+        "deduped": 0,
+        "rejected": 1,
+        "error_message": "1 span(s) dropped: malformed trace/span ID",
+    }
+    assert _undecodable_count() == before
+    # Pre-parse dropped spans count as received (rejected <= received) and
+    # are written to the DLQ, not merely counted.
+    assert otlp_metrics.spans_received_total._value.get() - received_before == 3
+    assert (
+        otlp_metrics.spans_rejected_total.labels(field="span")._value.get() - rejected_before == 1
+    )
+    assert _stored(receiver, "SELECT reason, field, trace_id, span_id FROM _dlq_rows") == [
+        (
+            "malformed_id",
+            "span",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "3333333333333333",
+        )
+    ]
+    span_ids = {row[0] for row in _stored(receiver, "SELECT span_id FROM spans_substrate")}
+    assert span_ids == {"1111111111111111", "2222222222222222"}
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "0123",
+        "0123456789abcdef  0123456789abcd",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ],
+    ids=["short", "whitespace", "non-hex"],
+)
+def test_hex_id_validation_rejects_malformed_values(bad_value: str) -> None:
+    assert len(bad_value) in (4, 32)
+    with pytest.raises(ValueError, match="traceId"):
+        _hex_id_to_base64("traceId", bad_value, 32)
+
+
+async def test_snake_case_id_fields_are_converted(receiver: OTLPReceiver) -> None:
+    payload = json.loads(_fixture_bytes("splitrail_trace.json"))
+    spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    for span in spans:
+        for old, new in (
+            ("traceId", "trace_id"),
+            ("spanId", "span_id"),
+            ("parentSpanId", "parent_span_id"),
+        ):
+            if old in span:
+                span[new] = span.pop(old)
+    result = await receiver._handle_http(json.dumps(payload).encode(), "application/json")
+    assert result["inserted"] == 3
+    rows = _stored(
+        receiver,
+        "SELECT trace_id, span_id, parent_span_id FROM spans_substrate "
+        "WHERE span_id = '1111111111111111'",
+    )
+    assert rows == [("0123456789abcdef0123456789abcdef", "1111111111111111", None)]
+
+
+async def test_unknown_json_fields_are_not_silently_ignored(receiver: OTLPReceiver) -> None:
+    before = _undecodable_count()
+    result = await receiver._handle_http(b'{"unknownField": 1}', "application/json")
+    assert result["inserted"] == result["deduped"] == result["rejected"] == 0
+    assert "undecodable request body" in result["error_message"]
+    assert _undecodable_count() == before + 1
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+
+
+async def test_wrong_signal_json_payload_is_undecodable_on_traces(
+    receiver: OTLPReceiver,
+) -> None:
+    before = _undecodable_count()
+    result = await receiver._handle_http(
+        _fixture_bytes("splitrail_metrics.json"), "application/json"
+    )
+    assert result["inserted"] == result["deduped"] == result["rejected"] == 0
+    assert "undecodable request body" in result["error_message"]
+    assert _undecodable_count() == before + 1
+
+
+async def test_splitrail_namespace_default_applies_on_protobuf_path(
+    receiver: OTLPReceiver,
+) -> None:
+    request = _request(service_name="splitrail", service_namespace=None)
+    result = await receiver._handle_batch(request)
+    assert result["inserted"] == 1
+    assert result["rejected"] == 0
+    assert receiver._resource_validator.drift_events_total == 0
+    assert _stored(receiver, "SELECT service_name, service_namespace FROM spans_substrate") == [
+        ("splitrail", "cli-tools")
+    ]
+
+
+async def test_splitrail_namespace_default_cannot_bypass_the_validator_allowlist(
+    store: HotStore,
+) -> None:
+    """A receiver whose allowlist excludes cli-tools must quarantine the span."""
+    validator = ResourceAttributeValidator(allowed_namespaces=frozenset({"bodai"}))
+    receiver = OTLPReceiver(store, grpc_port=0, http_port=0, resource_validator=validator)
+    request = _request(service_name="splitrail", service_namespace=None)
+    result = await receiver._handle_batch(request)
+    assert result["inserted"] == 0
+    assert result["rejected"] == 1
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+    quarantined = _stored(receiver, "SELECT reason, field FROM _dlq_rows")
+    assert quarantined == [("not_null", "service_namespace")]
+
+
+def test_metric_exemplar_hex_ids_round_trip_to_bytes() -> None:
+    from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2
+
+    request = metrics_service_pb2.ExportMetricsServiceRequest()
+    payload = json.loads(_fixture_bytes("splitrail_metrics_exemplar.json"))
+    _translate_otlp_json(request, payload, signal="metrics")
+    data_point = request.resource_metrics[0].scope_metrics[0].metrics[0].histogram.data_points[0]
+    exemplar = data_point.exemplars[0]
+    assert len(exemplar.trace_id) == 16
+    assert exemplar.trace_id.hex() == "0123456789abcdef0123456789abcdef"
+    assert len(exemplar.span_id) == 8
+    assert exemplar.span_id.hex() == "2222222222222222"
+    resource_attrs = {
+        attr.key: attr.value.string_value
+        for attr in request.resource_metrics[0].resource.attributes
+    }
+    assert "service.namespace" not in resource_attrs
+
+
+async def test_splitrail_cost_attribute_maps_to_gen_ai_usage_cost(
+    receiver: OTLPReceiver,
+) -> None:
+    """# req: REQ-SPLITRAIL-002
+
+    Splitrail emits ``splitrail.cost.usd`` (``gen_ai.usage.cost`` is absent).
+    A span whose only gen_ai meaning is the cost still lands flagged.
+    """
+    request = _request(
+        span_attrs=[
+            common_pb2.KeyValue(
+                key="splitrail.cost.usd",
+                value=common_pb2.AnyValue(double_value=0.42),
+            ),
+        ]
+    )
+    await receiver._handle_batch(request)
+    row = _stored(receiver, "SELECT gen_ai_usage_cost, has_gen_ai_attrs FROM spans_substrate")[0]
+    assert float(row[0]) == pytest.approx(0.42)
+    assert row[1] is True
+
+
+async def test_gen_ai_usage_cost_wins_over_splitrail_cost(receiver: OTLPReceiver) -> None:
+    request = _request(
+        span_attrs=[
+            common_pb2.KeyValue(
+                key="gen_ai.usage.cost",
+                value=common_pb2.AnyValue(double_value=0.9),
+            ),
+            common_pb2.KeyValue(
+                key="splitrail.cost.usd",
+                value=common_pb2.AnyValue(double_value=0.2),
+            ),
+        ]
+    )
+    await receiver._handle_batch(request)
+    cost = _stored(receiver, "SELECT gen_ai_usage_cost FROM spans_substrate")[0][0]
+    assert float(cost) == pytest.approx(0.9)
+
+
+async def test_splitrail_cost_used_when_gen_ai_cost_is_invalid(
+    receiver: OTLPReceiver,
+) -> None:
+    request = _request(
+        span_attrs=[
+            common_pb2.KeyValue(
+                key="gen_ai.usage.cost",
+                value=common_pb2.AnyValue(string_value="not-a-number"),
+            ),
+            common_pb2.KeyValue(
+                key="splitrail.cost.usd",
+                value=common_pb2.AnyValue(double_value=0.25),
+            ),
+        ]
+    )
+    await receiver._handle_batch(request)
+    cost = _stored(receiver, "SELECT gen_ai_usage_cost FROM spans_substrate")[0][0]
+    assert float(cost) == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0.0, 0.0),
+        (0.42, 0.42),
+        (3, 3.0),
+        (float("nan"), None),
+        (float("inf"), None),
+        (-0.01, None),
+        ("0.42", None),
+        (True, None),
+        (None, None),
+    ],
+)
+def test_as_cost_validates_finite_non_negative_numbers(value: Any, expected: float | None) -> None:
+    assert _as_cost(value) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        common_pb2.AnyValue(double_value=-0.01),
+        common_pb2.AnyValue(string_value="0.42"),
+    ],
+    ids=["negative", "string"],
+)
+async def test_invalid_cost_values_are_ignored(
+    receiver: OTLPReceiver, bad_value: common_pb2.AnyValue
+) -> None:
+    request = _request(
+        span_attrs=[
+            common_pb2.KeyValue(key="splitrail.cost.usd", value=bad_value),
+        ]
+    )
+    await receiver._handle_batch(request)
+    row = _stored(receiver, "SELECT gen_ai_usage_cost, has_gen_ai_attrs FROM spans_substrate")[0]
+    assert row == (None, False)
+
+
+async def test_json_routes_return_application_json_responses(
+    receiver: OTLPReceiver,
+) -> None:
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        traces = await client.post(
+            "/v1/traces",
+            content=_fixture_bytes("splitrail_trace.json"),
+            headers={"content-type": "application/json"},
+        )
+        metrics = await client.post(
+            "/v1/metrics",
+            content=_fixture_bytes("splitrail_metrics.json"),
+            headers={"content-type": "application/json"},
+        )
+        proto = await client.post(
+            "/v1/traces",
+            content=_request().SerializeToString(),
+            headers={"content-type": "application/x-protobuf"},
+        )
+    assert traces.status_code == 200
+    assert traces.headers["content-type"].startswith("application/json")
+    assert traces.json() == {}
+    assert metrics.status_code == 200
+    assert metrics.headers["content-type"].startswith("application/json")
+    assert metrics.json() == {}
+    assert proto.status_code == 200
+    assert proto.headers["content-type"].startswith("application/x-protobuf")
+
+
+async def test_http_routes_return_413_above_the_body_cap(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(receiver_mod, "MAX_HTTP_BODY_BYTES", 16)
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for route in ("/v1/traces", "/v1/metrics"):
+            response = await client.post(
+                route,
+                content=_fixture_bytes("splitrail_trace.json"),
+                headers={"content-type": "application/json"},
+            )
+            assert response.status_code == 413
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+
+
+class _ChunkedRequest:
+    """A minimal Starlette-like request exposing only headers and ``stream()``."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.headers: dict[str, str] = {}
+        self._chunks = chunks
+        self.consumed = 0
+
+    async def stream(self):
+        for chunk in self._chunks:
+            self.consumed += 1
+            yield chunk
+
+
+async def test_chunked_body_aborts_at_the_cap_without_buffering_the_rest(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(receiver_mod, "MAX_HTTP_BODY_BYTES", 10)
+    too_big = _ChunkedRequest([b"123456", b"abcdef", b"x"])
+    assert await receiver._read_capped_body(too_big) is None
+    assert too_big.consumed == 2
+    within_cap = _ChunkedRequest([b"abc", b"def"])
+    assert await receiver._read_capped_body(within_cap) == b"abcdef"
+
+
+async def test_json_trace_route_reports_partial_success_for_a_dropped_span(
+    receiver: OTLPReceiver,
+) -> None:
+    payload = json.loads(_fixture_bytes("splitrail_trace.json"))
+    payload["resourceSpans"][0]["scopeSpans"][0]["spans"][2]["traceId"] = (
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    )
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/traces",
+            content=json.dumps(payload).encode(),
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 200
+    partial = response.json()["partialSuccess"]
+    assert partial["rejectedSpans"] == "1"
+    assert "malformed trace/span ID" in partial["errorMessage"]
+
+
+async def test_http_traces_json_batch_over_cap_reports_rejected_in_partial_success(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(receiver, "MAX_BATCH_SIZE", 2)
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/traces",
+            content=_fixture_bytes("splitrail_trace.json"),
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 200
+    partial = response.json()["partialSuccess"]
+    assert partial["rejectedSpans"] == "3"
+    assert "MAX_BATCH_SIZE=2" in partial["errorMessage"]
+
+
+async def test_http_json_route_surfaces_a_decode_error_in_partial_success(
+    receiver: OTLPReceiver,
+) -> None:
+    before = _undecodable_count()
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/traces",
+            content=b'{"unknownField": 1}',
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 200
+    message = response.json()["partialSuccess"]["errorMessage"]
+    assert "undecodable request body" in message
+    assert _undecodable_count() == before + 1
+
+
+async def test_recursion_error_from_deeply_nested_json_counts_as_undecodable(
+    receiver: OTLPReceiver,
+) -> None:
+    before = _undecodable_count()
+    nested = b"{" + b'"resourceSpans":' + b"[" * 1500 + b"]" * 1500 + b"}"
+    result = await receiver._handle_http(nested, "application/json")
+    assert result["inserted"] == result["deduped"] == result["rejected"] == 0
+    assert "undecodable request body" in result["error_message"]
+    assert _undecodable_count() == before + 1
+
+
+async def test_decoded_batch_over_max_batch_size_is_rejected(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An over-cap export reports its decoded count as rejected, not zero.
+
+    The body decoded fine; throwing it away while answering ``rejected=0`` and
+    booking it undecodable is the silent-loss shape this path exists to
+    prevent.
+    """
+    monkeypatch.setattr(receiver, "MAX_BATCH_SIZE", 2)
+    before = _undecodable_count()
+    received_before = otlp_metrics.spans_received_total._value.get()
+    rejected_before = otlp_metrics.spans_rejected_total.labels(field="batch_size")._value.get()
+    result = await receiver._handle_http(_fixture_bytes("splitrail_trace.json"), "application/json")
+    assert result["inserted"] == result["deduped"] == 0
+    assert result["rejected"] == 3
+    assert "MAX_BATCH_SIZE=2" in result["error_message"]
+    assert _undecodable_count() == before
+    assert otlp_metrics.spans_received_total._value.get() - received_before == 3
+    assert (
+        otlp_metrics.spans_rejected_total.labels(field="batch_size")._value.get() - rejected_before
+        == 3
+    )
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+
+
+async def test_protobuf_batch_over_max_batch_size_is_rejected_with_decoded_count(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The protobuf/gRPC transport enforces the same cap as JSON."""
+    monkeypatch.setattr(receiver, "MAX_BATCH_SIZE", 1)
+    request = _request()
+    second = trace_pb2.Span(
+        trace_id=b"\x03" * 16,
+        span_id=b"\x04" * 8,
+        name="second",
+        start_time_unix_nano=2_000_000_000,
+        end_time_unix_nano=2_005_000_000,
+    )
+    request.resource_spans[0].scope_spans[0].spans.append(second)
+    result = await receiver._handle_batch(request)
+    assert result["inserted"] == result["deduped"] == 0
+    assert result["rejected"] == 2
+    assert "MAX_BATCH_SIZE=1" in result["error_message"]
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+
+
+@pytest.mark.parametrize("exc_type", [TypeError, ValueError])
+async def test_sanitizer_bug_propagates_instead_of_reporting_undecodable(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch, exc_type: type[Exception]
+) -> None:
+    """Only decode/ParseDict failures are undecodable; sanitizer bugs fail loud."""
+
+    def _boom(payload: dict[str, Any], dropped_rows: list[dict[str, Any]]) -> int:
+        raise exc_type("sanitizer bug")
+
+    monkeypatch.setattr(receiver_mod, "_sanitize_spans", _boom)
+    before = _undecodable_count()
+    with pytest.raises(exc_type, match="sanitizer bug"):
+        await receiver._handle_http(_fixture_bytes("splitrail_trace.json"), "application/json")
+    assert _undecodable_count() == before
+
+
+async def test_dropped_span_dlq_restores_nested_link_ids(receiver: OTLPReceiver) -> None:
+    """A dropped span's already-converted link IDs reach the DLQ as hex."""
+    payload = json.loads(_fixture_bytes("splitrail_trace.json"))
+    spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    span = spans[2]
+    span["traceId"] = "0123456789abcdef0123456789abcdef"
+    span["links"] = [
+        {
+            "traceId": "ffffffffffffffffffffffffffffffff",
+            "spanId": "zzzzzzzzzzzzzzzz",
+        }
+    ]
+    result = await receiver._handle_http(json.dumps(payload).encode(), "application/json")
+    assert result["inserted"] == 2
+    assert result["rejected"] == 1
+    rows = _stored(receiver, "SELECT row_json FROM _dlq_rows")
+    row = json.loads(rows[0][0])
+    assert row["traceId"] == "0123456789abcdef0123456789abcdef"
+    assert row["links"][0]["traceId"] == "ffffffffffffffffffffffffffffffff"
+    assert row["links"][0]["spanId"] == "zzzzzzzzzzzzzzzz"
+
+
+async def test_json_body_above_the_json_cap_returns_413(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(receiver_mod, "MAX_JSON_BODY_BYTES", 100)
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/traces",
+            content=_fixture_bytes("splitrail_trace.json"),
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 413
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(0,)]
+
+
+async def test_legacy_instrumentation_library_spans_payload_is_surfaced(
+    receiver: OTLPReceiver,
+) -> None:
+    """A deprecated-field payload must not land wrong-length IDs silently."""
+    payload = {
+        "resourceSpans": [
+            {
+                "instrumentationLibrarySpans": [
+                    {
+                        "spans": [
+                            {
+                                "traceId": "0123456789abcdef0123456789abcdef",
+                                "spanId": "1111111111111111",
+                                "name": "legacy",
+                                "startTimeUnixNano": "1000000000",
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+    result = await receiver._handle_http(json.dumps(payload).encode(), "application/json")
+    assert result["inserted"] == 0
+    assert "undecodable request body" in result["error_message"]
+
+
+def test_post_parse_invalid_id_lengths_are_dropped() -> None:
+    from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2
+    from opentelemetry.proto.metrics.v1 import metrics_pb2
+
+    trace_request = trace_service_pb2.ExportTraceServiceRequest(
+        resource_spans=[
+            trace_pb2.ResourceSpans(
+                scope_spans=[
+                    trace_pb2.ScopeSpans(
+                        spans=[
+                            trace_pb2.Span(trace_id=b"\x01" * 16, span_id=b"\x02" * 8, name="ok"),
+                            trace_pb2.Span(trace_id=b"\x01" * 24, span_id=b"\x02" * 8, name="bad"),
+                        ]
+                    )
+                ]
+            )
+        ]
+    )
+    rows, exemplars = _drop_invalid_proto_ids(trace_request)
+    assert [row["name"] for row in rows] == ["bad"]
+    assert rows[0]["trace_id"] == "01" * 24
+    assert rows[0]["span_id"] == "02" * 8
+    assert exemplars == 0
+    spans = trace_request.resource_spans[0].scope_spans[0].spans
+    assert [span.name for span in spans] == ["ok"]
+
+    metric_request = metrics_service_pb2.ExportMetricsServiceRequest(
+        resource_metrics=[
+            metrics_pb2.ResourceMetrics(
+                scope_metrics=[
+                    metrics_pb2.ScopeMetrics(
+                        metrics=[
+                            metrics_pb2.Metric(
+                                name="m",
+                                histogram=metrics_pb2.Histogram(
+                                    data_points=[
+                                        metrics_pb2.HistogramDataPoint(
+                                            exemplars=[
+                                                metrics_pb2.Exemplar(
+                                                    trace_id=b"\x01" * 24,
+                                                    span_id=b"\x02" * 8,
+                                                ),
+                                                metrics_pb2.Exemplar(
+                                                    trace_id=b"\x01" * 16,
+                                                    span_id=b"\x02" * 8,
+                                                ),
+                                            ]
+                                        )
+                                    ]
+                                ),
+                            )
+                        ]
+                    )
+                ]
+            )
+        ]
+    )
+    metric_rows, metric_exemplars = _drop_invalid_proto_ids(metric_request)
+    assert metric_rows == []
+    assert metric_exemplars == 1
+    remaining = metric_request.resource_metrics[0].scope_metrics[0].metrics[0]
+    assert len(remaining.histogram.data_points[0].exemplars) == 1
+
+
+async def test_gzip_content_encoding_is_decoded_on_json_routes(
+    receiver: OTLPReceiver,
+) -> None:
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        traces = await client.post(
+            "/v1/traces",
+            content=gzip.compress(_fixture_bytes("splitrail_trace.json")),
+            headers={"content-type": "application/json", "content-encoding": "gzip"},
+        )
+        metrics = await client.post(
+            "/v1/metrics",
+            content=gzip.compress(_fixture_bytes("splitrail_metrics.json")),
+            headers={"content-type": "application/json", "content-encoding": "gzip"},
+        )
+    assert traces.status_code == 200
+    assert traces.json() == {}
+    assert metrics.status_code == 200
+    assert metrics.json() == {}
+    assert _stored(receiver, "SELECT count(*) FROM spans_substrate") == [(3,)]
+    assert _stored(receiver, "SELECT count(*) FROM metrics_substrate") == [(2,)]
+
+
+async def test_gzip_body_exceeding_the_cap_returns_413(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(receiver_mod, "MAX_HTTP_BODY_BYTES", 200)
+    compressed = gzip.compress(b" " * 5000)
+    assert len(compressed) < 200
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/traces",
+            content=compressed,
+            headers={"content-type": "application/json", "content-encoding": "gzip"},
+        )
+    assert response.status_code == 413
+
+
+async def test_unsupported_content_encoding_surfaces_an_error(
+    receiver: OTLPReceiver,
+) -> None:
+    before = _undecodable_count()
+    app = receiver._build_http_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/traces",
+            content=_fixture_bytes("splitrail_trace.json"),
+            headers={"content-type": "application/json", "content-encoding": "br"},
+        )
+    assert response.status_code == 200
+    message = response.json()["partialSuccess"]["errorMessage"]
+    assert "unsupported Content-Encoding" in message
+    assert _undecodable_count() == before + 1
+
+
+def test_normalize_row_columns_fast_path_and_union() -> None:
+    homogeneous = [{"a": 1, "b": None}, {"b": 2, "a": 3}]
+    assert _normalize_row_columns(homogeneous) is homogeneous
+    heterogeneous = [{"a": 1}, {"a": 2, "b": 3}]
+    assert _normalize_row_columns(heterogeneous) == [
+        {"a": 1, "b": None},
+        {"a": 2, "b": 3},
+    ]

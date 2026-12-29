@@ -1,0 +1,65 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "splitrail"}},
+          {"key": "service.version", "value": {"stringValue": "3.13.3"}},
+          {"key": "telemetry.sdk.name", "value": {"stringValue": "splitrail"}},
+          {"key": "telemetry.sdk.language", "value": {"stringValue": "rust"}},
+          {"key": "telemetry.sdk.version", "value": {"stringValue": "3.13.3"}}
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {"name": "splitrail", "version": "3.13.3"},
+          "metrics": [
+            {
+              "name": "gen_ai.client.token.usage",
+              "description": "Token usage by type",
+              "unit": "{token}",
+              "histogram": {
+                "aggregationTemporality": 2,
+                "dataPoints": [
+                  {
+                    "attributes": [
+                      {"key": "splitrail.analyzer", "value": {"stringValue": "Claude Code"}},
+                      {"key": "gen_ai.request.model", "value": {"stringValue": "MiniMax-M3.1-Flash"}},
+                      {"key": "gen_ai.token.type", "value": {"stringValue": "input"}}
+                    ],
+                    "startTimeUnixNano": "1798547364006358999",
+                    "timeUnixNano": "1798547364006359000",
+                    "count": "10",
+                    "sum": 1000.0,
+                    "bucketCounts": ["0", "2", "8"],
+                    "explicitBounds": [1.0, 100.0]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "splitrail.cost.usd",
+              "description": "Estimated cost in USD",
+              "unit": "USD",
+              "sum": {
+                "aggregationTemporality": 2,
+                "isMonotonic": true,
+                "dataPoints": [
+                  {
+                    "attributes": [
+                      {"key": "splitrail.analyzer", "value": {"stringValue": "Claude Code"}},
+                      {"key": "gen_ai.request.model", "value": {"stringValue": "MiniMax-M3.1-Flash"}}
+                    ],
+                    "startTimeUnixNano": "1798547364006358999",
+                    "timeUnixNano": "1798547364006359000",
+                    "asDouble": 48.031938
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
