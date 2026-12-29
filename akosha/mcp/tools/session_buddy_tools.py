@@ -41,6 +41,10 @@ _MEMORY_LINEAGE_FIELDS: tuple[str, ...] = (
     "session_id",
     "user_id",
     "created_at",
+    # Phase 5 of the fleet memory retrieval plan: optional capture-harness
+    # identity (e.g. "pax", "claude"). Older producers omit it, and the
+    # None-filtering loop below leaves the key out when it is absent.
+    "harness",
 )
 
 #: DuckDB reports the conversations embedding column as ``FLOAT[<width>]``.

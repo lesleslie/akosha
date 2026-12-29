@@ -9,6 +9,7 @@ validation as a write and returns the rows it *would* write
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -138,6 +139,48 @@ class TestStoreMemoryDryRun:
         assert result["status"] == "stored"
         assert "preview_rows" not in result
         assert _row_count(hot_store) == before + 1
+
+
+class TestMemoryHarnessMetadata:
+    @pytest.mark.asyncio
+    async def test_harness_lineage_field_survives_store_memory(self, hot_store: HotStore) -> None:
+        """Phase 5: the optional ``harness`` tag is persisted on pushed memories.
+
+        Older producers do not send it, so the key stays absent rather than
+        being stamped as ``None``.
+        """
+        registry = _make_registry()
+        register_session_buddy_tools(registry, hot_store)
+
+        store_func = registry.tools["akosha_store_memory"].decorated
+        await store_func(
+            memory_id="mem_pax",
+            text="captured under pax",
+            embedding=_DIM384,
+            metadata={"source": "http://localhost:8678", "harness": "pax"},
+        )
+        await store_func(
+            memory_id="mem_legacy",
+            text="captured by an older producer",
+            embedding=_DIM384,
+            metadata={"source": "http://localhost:8678"},
+        )
+
+        rows = dict(
+            hot_store.conn.execute(
+                "SELECT conversation_id, metadata FROM conversations "
+                "WHERE conversation_id IN ('mem_pax', 'mem_legacy')"
+            ).fetchall()
+        )
+        pax_metadata = rows["mem_pax"]
+        if isinstance(pax_metadata, str):
+            pax_metadata = json.loads(pax_metadata)
+        legacy_metadata = rows["mem_legacy"]
+        if isinstance(legacy_metadata, str):
+            legacy_metadata = json.loads(legacy_metadata)
+
+        assert pax_metadata["harness"] == "pax"
+        assert "harness" not in legacy_metadata
 
 
 class TestBatchStoreMemoriesDryRun:

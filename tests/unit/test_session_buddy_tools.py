@@ -251,7 +251,7 @@ class TestStoreMemory:
 
     @pytest.mark.asyncio
     async def test_store_memory_preserves_lineage_fields(self, registry_and_store):
-        """The ten Session-Buddy lineage fields survive into the stored metadata."""
+        """The eleven Session-Buddy lineage fields survive into the stored metadata."""
         _, mock_hot_store, akosha_store_memory = registry_and_store
         mock_hot_store.insert = AsyncMock()
         lineage = {
@@ -265,6 +265,7 @@ class TestStoreMemory:
             "session_id": "sess-1",
             "user_id": "user-1",
             "created_at": "2026-02-08T12:00:00Z",
+            "harness": "pax",
         }
 
         with (
@@ -312,6 +313,9 @@ class TestStoreMemory:
         stored_metadata = mock_record_class.call_args.kwargs["metadata"]
         assert stored_metadata["task_class"] == TASK_CLASS_SESSION_MEMORY
         assert "session_id" not in stored_metadata
+        # Optional since Phase 5 of the fleet memory retrieval plan: older
+        # producers omit it, and the key must not appear as None.
+        assert "harness" not in stored_metadata
 
     @pytest.mark.asyncio
     async def test_store_memory_none_error_uses_resolved_width(self, registry_and_store):
