@@ -99,6 +99,34 @@ class TestEmbeddingSpace:
         assert space.model == "legacy-model"
         assert space.dim == 384
 
+    def test_resolve_uses_active_service_model(self) -> None:
+        service = SimpleNamespace(model_name=lambda: "voyage-4")
+        space = resolve_embedding_space(embedding_service=service)
+        assert space == EmbeddingSpace(model="voyage-4", dim=FLEET_EMBEDDING_DIM)
+        assert embedding_dim_module.resolve_embedding_model(service) == "voyage-4"
+
+    def test_resolve_model_falls_back_when_service_has_none(self) -> None:
+        assert (
+            embedding_dim_module.resolve_embedding_model(SimpleNamespace()) == FLEET_EMBEDDING_MODEL
+        )
+        assert (
+            embedding_dim_module.resolve_embedding_model(SimpleNamespace(model_name=lambda: "   "))
+            == FLEET_EMBEDDING_MODEL
+        )
+
+        def _boom() -> str:
+            raise RuntimeError("service not ready")
+
+        assert (
+            embedding_dim_module.resolve_embedding_model(SimpleNamespace(model_name=_boom))
+            == FLEET_EMBEDDING_MODEL
+        )
+
+    def test_explicit_model_wins_over_active_service(self) -> None:
+        service = SimpleNamespace(model_name=lambda: "voyage-4")
+        space = resolve_embedding_space(embedding_model="explicit-model", embedding_service=service)
+        assert space.model == "explicit-model"
+
 
 class TestValidateStoredEmbeddingSpace:
     """Stored pairs are asserted; unknown (legacy) models are tolerated."""

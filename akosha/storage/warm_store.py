@@ -99,9 +99,15 @@ class WarmStore:
 
         self.db_path = database_path
         self._embedding_dimension: int = embedding_dimension
+        embedding_service = None
+        if embedding_model is None:
+            from akosha.processing.embeddings import get_embedding_service
+
+            embedding_service = get_embedding_service()
         self._embedding_space: EmbeddingSpace = resolve_embedding_space(
             embedding_dim=embedding_dimension,
             embedding_model=embedding_model,
+            embedding_service=embedding_service,
         )
         self.conn: duckdb.DuckDBPyConnection | None = None
         self._lock = asyncio.Lock()

@@ -30,9 +30,7 @@ def _patch_probe(
 class TestEmbeddingSettingsWiring:
     """Default settings enable Oneiric's cloud first leg from fleet secrets."""
 
-    def test_default_settings_use_openai_env_key(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_default_settings_use_openai_env_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test-env")
         monkeypatch.delenv("ONEIRIC__EMBEDDINGS__OPENAI_API_KEY", raising=False)
         monkeypatch.setattr(embeddings_module, "_load_operator_secrets", lambda: {})
@@ -65,6 +63,35 @@ class TestEmbeddingSettingsWiring:
         service = EmbeddingService()
 
         assert service._settings.openai_api_key == "sk-store"
+
+    def test_default_settings_use_voyage_key_and_select_voyage_backend(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VOYAGE_API_KEY", "pa-test-env")
+        for name in (
+            "ONEIRIC__EMBEDDINGS__VOYAGE_API_KEY",
+            "ONEIRIC__EMBEDDINGS__BACKEND",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(embeddings_module, "_load_operator_secrets", lambda: {})
+
+        service = EmbeddingService()
+
+        assert service._settings.voyage_api_key == "pa-test-env"
+        assert service._settings.backend == "voyage"
+
+    def test_explicit_oneiric_backend_wins_over_voyage_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VOYAGE_API_KEY", "pa-test-env")
+        monkeypatch.setenv("ONEIRIC__EMBEDDINGS__BACKEND", "openai_direct")
+        monkeypatch.delenv("ONEIRIC__EMBEDDINGS__VOYAGE_API_KEY", raising=False)
+        monkeypatch.setattr(embeddings_module, "_load_operator_secrets", lambda: {})
+
+        service = EmbeddingService()
+
+        assert service._settings.voyage_api_key == "pa-test-env"
+        assert service._settings.backend == "openai_direct"
 
 
 class TestEmbeddingService:
@@ -164,9 +191,7 @@ class TestEmbeddingService:
             calls += 1
             return True
 
-        monkeypatch.setattr(
-            service, "_probe_order", lambda: (("openai_direct", probe),)
-        )
+        monkeypatch.setattr(service, "_probe_order", lambda: (("openai_direct", probe),))
 
         await service.initialize()
         await service.initialize()

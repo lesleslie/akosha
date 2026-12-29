@@ -60,18 +60,27 @@ def _resolve_embedding_secret(name: str) -> str | None:
 def _default_embedding_settings() -> EmbeddingSettings:
     """Build settings for Oneiric's cloud-first embedding fallback chain.
 
-    ``ONEIRIC__EMBEDDINGS__*`` wins when present. When no prefixed OpenAI
-    key is set, the fleet's conventional ``OPENAI_API_KEY`` (environment or
-    ``~/.config/secrets.env``) enables the ``openai_direct`` leg while the
-    remaining probes stay in place as Oneiric's fallback chain.
+    ``ONEIRIC__EMBEDDINGS__*`` wins when present. When no prefixed OpenAI or
+    Voyage key is set, the fleet's conventional ``OPENAI_API_KEY`` and
+    ``VOYAGE_API_KEY`` (environment or ``~/.config/secrets.env``) enable their
+    legs. With a Voyage key present and no explicit ``backend`` configured,
+    the Voyage leg is selected so Akosha's vectors stay in the Voyage space
+    instead of probing OpenAI first.
     """
     settings = EmbeddingSettings.from_env()
+    updates: dict[str, str] = {}
     if settings.openai_enabled and not settings.openai_api_key:
         openai_key = _resolve_embedding_secret("OPENAI_API_KEY")
         if openai_key:
-            settings = settings.model_copy(
-                update={"openai_api_key": openai_key},
-            )
+            updates["openai_api_key"] = openai_key
+    if settings.voyage_enabled and not settings.voyage_api_key:
+        voyage_key = _resolve_embedding_secret("VOYAGE_API_KEY")
+        if voyage_key:
+            updates["voyage_api_key"] = voyage_key
+            if settings.backend is None:
+                updates["backend"] = "voyage"
+    if updates:
+        settings = settings.model_copy(update=updates)
     return settings
 
 

@@ -286,7 +286,10 @@ def resolve_index_space(
     space = getattr(hot_store, "embedding_space", None)
     if isinstance(space, EmbeddingSpace):
         return space
-    return resolve_embedding_space(embedding_dim=resolve_embedding_dim(embedding_service))
+    return resolve_embedding_space(
+        embedding_dim=resolve_embedding_dim(embedding_service),
+        embedding_service=embedding_service,
+    )
 
 
 def build_retrieval_health(

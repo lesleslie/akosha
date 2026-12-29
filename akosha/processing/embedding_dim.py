@@ -187,23 +187,64 @@ class EmbeddingSpace:
         return f"{self.model}:{self.dim}"
 
 
+def resolve_embedding_model(
+    embedding_service: object | None = None,
+) -> str:
+    """Return the embedding model name for the active backend.
+
+    Resolution order:
+
+    1. ``embedding_service.model_name()`` when it returns a non-empty string
+       (the live backend's configured model, e.g. ``voyage-4``).
+    2. :data:`FLEET_EMBEDDING_MODEL`, the fleet model contract.
+
+    Args:
+        embedding_service: Optional service exposing ``model_name()``.
+            ``None`` is the fleet default path.
+
+    Returns:
+        The resolved embedding model name.
+    """
+    if embedding_service is not None:
+        model_name = getattr(embedding_service, "model_name", None)
+        if callable(model_name):
+            try:
+                name = model_name()
+            except Exception as exc:  # noqa: BLE001, RUF100 - background_task: probing the embedding service model falls back when the call raises
+                logger.debug(
+                    "akosha.embedding_dim.model_name_failed",
+                    extra={"error": str(exc)},
+                )
+                name = None
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    return FLEET_EMBEDDING_MODEL
+
+
 def resolve_embedding_space(
     embedding_dim: int | None = None,
     embedding_model: str | None = None,
+    embedding_service: object | None = None,
 ) -> EmbeddingSpace:
     """Return the active embedding space pair.
 
     Args:
         embedding_dim: Explicit width to pin; ``None`` uses the fleet width
             contract (:data:`DEFAULT_DIMENSION`).
-        embedding_model: Explicit model name to pin; ``None`` uses the fleet
+        embedding_model: Explicit model name to pin; ``None`` uses the active
+            embedding service's model when it exposes one, else the fleet
             model contract (:data:`FLEET_EMBEDDING_MODEL`).
+        embedding_service: Optional service exposing ``model_name()``.
 
     Returns:
         The validated :class:`EmbeddingSpace` pair.
     """
     resolved_dim = embedding_dim if embedding_dim is not None else resolve_embedding_dim()
-    resolved_model = embedding_model if embedding_model is not None else FLEET_EMBEDDING_MODEL
+    resolved_model = (
+        embedding_model
+        if embedding_model is not None
+        else resolve_embedding_model(embedding_service)
+    )
     return EmbeddingSpace(model=resolved_model, dim=resolved_dim)
 
 
@@ -388,6 +429,7 @@ __all__ = [
     "EmbeddingSpaceMismatchError",
     "record_embedding_space",
     "resolve_embedding_dim",
+    "resolve_embedding_model",
     "resolve_embedding_space",
     "validate_record_embedding_space",
     "validate_stored_embedding_space",
