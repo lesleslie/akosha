@@ -246,6 +246,31 @@ def record_decay_applied(category: str, count: int = 1) -> None:
     decay_applied.labels(category=category).inc(count)
 
 
+# ============================================================================
+# Memory Projection Preview Metrics
+# ============================================================================
+
+#: Prometheus rendering of the plan's ``memory_projection_preview`` metric:
+#: a Counter gains the ``_total`` suffix.
+MEMORY_PROJECTION_PREVIEW_METRIC = "akosha_memory_projection_preview_total"
+
+memory_projection_preview: Counter = Counter(
+    name=MEMORY_PROJECTION_PREVIEW_METRIC,
+    documentation=("Dry-run memory projection writes that returned a preview, by tool"),
+    labelnames=["tool"],
+    registry=get_metrics_registry(),
+)
+
+
+def record_memory_projection_preview(tool: str) -> None:
+    """Record one ``dry_run`` memory projection preview for ``tool``.
+
+    One increment per dry-run tool call; how many rows the call would have
+    written travels in the result's ``would_write_rows``.
+    """
+    memory_projection_preview.labels(tool=tool).inc()
+
+
 @contextmanager
 def observe_search_latency(
     query_type: Literal["semantic", "keyword", "hybrid", "graph"],
@@ -1149,6 +1174,7 @@ __all__ = [
     "knowledge_graph_entities",
     "knowledge_graph_query_duration",
     "knowledge_graph_relationships",
+    "memory_projection_preview",
     # Operations
     "observe_operation",
     # Search
@@ -1163,6 +1189,7 @@ __all__ = [
     "record_deduplication_check",
     # Ingestion
     "record_ingestion_record",
+    "record_memory_projection_preview",
     # Utilities
     "reset_all_metrics",
     "search_latency",

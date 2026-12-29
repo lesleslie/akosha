@@ -14,9 +14,11 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from akosha.observability.prometheus_metrics import record_memory_projection_preview
 from akosha.processing.embedding_dim import resolve_embedding_dim
 from akosha.storage.aging import TASK_CLASS_SESSION_MEMORY
 
@@ -151,6 +153,202 @@ def _expected_embedding_dim(hot_store: object) -> tuple[int, str | None]:
     return expected, None
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedMemory:
+    """A validated memory, ready to store or to preview."""
+
+    record: Any
+    embedding_dim: int
+    source: str
+    memory_type: str
+
+
+def _build_memory_record(
+    hot_store: object,
+    memory_id: str,
+    text: str,
+    embedding: list[float] | list[list[float]] | None,
+    metadata: dict[str, Any] | None,
+) -> tuple[_PreparedMemory | None, dict[str, Any] | None]:
+    """Validate a pushed memory and build the ``HotRecord`` it would store.
+
+    Shared by the write path and the ``dry_run`` preview path so a preview
+    rejects exactly what a write rejects. Returns ``(prepared, None)`` on
+    success, or ``(None, failure)`` where ``failure`` is the tool's
+    ``status="failed"`` payload.
+    """
+    if not memory_id:
+        return None, {
+            "status": "failed",
+            "memory_id": memory_id,
+            "error": "Invalid memory_id: must be non-empty string",
+        }
+
+    if not text:
+        return None, {
+            "status": "failed",
+            "memory_id": memory_id,
+            "error": "Invalid text: must be non-empty string",
+        }
+
+    # Validate embedding width against the contract and the live schema.
+    expected_dim, config_error = _expected_embedding_dim(hot_store)
+    if config_error is not None:
+        logger.error("Rejecting memory %s: %s", memory_id, config_error)
+        return None, {
+            "status": "failed",
+            "memory_id": memory_id,
+            "error": config_error,
+        }
+
+    if embedding is None:
+        # Explicit None check: embedding is required for HotRecord
+        return None, {
+            "status": "failed",
+            "memory_id": memory_id,
+            "error": (f"Embedding is required: must be a {expected_dim}-dimensional vector"),
+        }
+
+    embedding_dim = len(embedding)
+    if embedding_dim != expected_dim:
+        error = (
+            f"Invalid embedding dimension: expected {expected_dim}-dimensional "
+            f"vector, got {embedding_dim}"
+        )
+        logger.warning("Rejecting memory %s: %s", memory_id, error)
+        return None, {
+            "status": "failed",
+            "memory_id": memory_id,
+            "embedding_dim": embedding_dim,
+            "error": error,
+        }
+
+    # Extract normalized metadata and provenance.
+    normalized_metadata = _build_memory_metadata(metadata)
+
+    # Use HotRecord model for validation/insertion
+    from typing import cast as _cast
+
+    from akosha.models import HotRecord
+
+    # ``embedding`` is ``list[float] | list[list[float]]`` at the type
+    # level (the latter is unsupported but documented). The width
+    # check above matches a flat vector of the expected width; cast so
+    # HotRecord.embedding (which is typed ``list[float]``) accepts it.
+    record = HotRecord(
+        system_id=normalized_metadata["source"],
+        conversation_id=memory_id,
+        content=text,
+        embedding=_cast("list[float]", embedding),
+        timestamp=datetime.fromisoformat(metadata.get("created_at", datetime.now(UTC).isoformat()))
+        if metadata
+        else datetime.now(UTC),
+        metadata=normalized_metadata,
+    )
+    return (
+        _PreparedMemory(
+            record=record,
+            embedding_dim=embedding_dim,
+            source=normalized_metadata["source"],
+            memory_type=normalized_metadata["type"],
+        ),
+        None,
+    )
+
+
+def _memory_row_preview(record: Any) -> dict[str, Any]:
+    """Describe a validated ``HotRecord`` without its embedding vector."""
+    return {
+        "system_id": record.system_id,
+        "conversation_id": record.conversation_id,
+        "content": record.content,
+        "embedding_dim": len(record.embedding),
+        "timestamp": record.timestamp.isoformat(),
+        "metadata": record.metadata,
+    }
+
+
+def _preview_batch(
+    hot_store: object,
+    memories: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate a batch without storing and return its preview rows.
+
+    Mirrors the batch write's per-memory validation and error collection, so
+    a dry run reports the same failures a real batch would.
+    """
+    record_memory_projection_preview("akosha_batch_store_memories")
+
+    preview_rows: list[dict[str, Any]] = []
+    failed_count = 0
+    errors: list[dict[str, Any]] = []
+
+    for memory_dict in memories:
+        try:
+            memory_id = memory_dict.get("memory_id")
+            text = memory_dict.get("text")
+            embedding = memory_dict.get("embedding")
+            mem_metadata = memory_dict.get("metadata")
+
+            if not memory_id or not text:
+                failed_count += 1
+                errors.append(
+                    {
+                        "memory_id": memory_id,
+                        "error": "Missing required field (memory_id or text)",
+                    }
+                )
+                continue
+
+            prepared, failure = _build_memory_record(
+                hot_store, memory_id, text, embedding, mem_metadata
+            )
+            if failure is not None or prepared is None:
+                failed_count += 1
+                errors.append(
+                    {
+                        "memory_id": memory_id,
+                        "error": (failure or {}).get("error", "Unknown error"),
+                    }
+                )
+                continue
+
+            preview_rows.append(_memory_row_preview(prepared.record))
+        except Exception as e:  # noqa: BLE001, RUF100 - mcp_tool_handler: per-memory preview failure is collected into the tool error list
+            failed_count += 1
+            errors.append(
+                {
+                    "memory_id": memory_dict.get("memory_id", "unknown"),
+                    "error": str(e),
+                }
+            )
+
+    if failed_count == 0:
+        status = "dry_run"
+    elif preview_rows:
+        status = "partial"
+    else:
+        status = "failed"
+
+    logger.info(
+        "Batch dry run completed: %d/%d would write, %d failed",
+        len(preview_rows),
+        len(memories),
+        failed_count,
+    )
+
+    return {
+        "status": status,
+        "dry_run": True,
+        "total": len(memories),
+        "stored": 0,
+        "would_write_rows": len(preview_rows),
+        "preview_rows": preview_rows,
+        "failed": failed_count,
+        "errors": errors,
+    }
+
+
 def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotStore) -> None:
     """Register Session-Buddy integration tools with MCP server.
 
@@ -181,6 +379,7 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
         text: str,
         embedding: list[float] | list[list[float]] | None = None,
         metadata: dict[str, Any] | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Store a memory directly from Session-Buddy via HTTP.
 
@@ -197,16 +396,23 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                 - original_id: Original memory ID
                 - created_at: ISO timestamp
                 - type: Memory type (e.g., "session_memory")
+            dry_run: When True, perform the full validation and build the row
+                exactly as a write would, then return the preview without
+                writing anything to the hot store.
 
         Returns:
             Dict with status and metadata:
                 {
-                    "status": "stored" | "failed",
+                    "status": "stored" | "dry_run" | "failed",
                     "memory_id": str,
                     "stored_at": str (ISO timestamp),
                     "embedding_dim": int | None,
                     "error": str | None
                 }
+            A successful ``dry_run=True`` call returns ``status="dry_run"``
+            with ``preview_rows`` (the rows it would write, embedding vector
+            omitted) and ``would_write_rows`` (their count); ``stored_at`` is
+            absent because nothing was stored.
 
         Example:
             >>> result = await akosha_store_memory(
@@ -228,59 +434,41 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
             - Source tracking is enforced via metadata
         """
         try:
-            # Validate input
-            if not memory_id:
-                return {
+            if dry_run:
+                record_memory_projection_preview("akosha_store_memory")
+
+            prepared, failure = _build_memory_record(
+                hot_store, memory_id, text, embedding, metadata
+            )
+            if failure is not None or prepared is None:
+                return failure or {
                     "status": "failed",
                     "memory_id": memory_id,
-                    "error": "Invalid memory_id: must be non-empty string",
+                    "error": "Failed to prepare memory record",
                 }
 
-            if not text:
-                return {
-                    "status": "failed",
-                    "memory_id": memory_id,
-                    "error": "Invalid text: must be non-empty string",
-                }
+            embedding_dim = prepared.embedding_dim
+            source = prepared.source
+            memory_type = prepared.memory_type
 
-            # Validate embedding width against the contract and the live schema.
-            expected_dim, config_error = _expected_embedding_dim(hot_store)
-            if config_error is not None:
-                logger.error("Rejecting memory %s: %s", memory_id, config_error)
-                return {
-                    "status": "failed",
-                    "memory_id": memory_id,
-                    "error": config_error,
-                }
-
-            if embedding is None:
-                # Explicit None check: embedding is required for HotRecord
-                return {
-                    "status": "failed",
-                    "memory_id": memory_id,
-                    "error": (
-                        f"Embedding is required: must be a {expected_dim}-dimensional vector"
-                    ),
-                }
-
-            embedding_dim = len(embedding)
-            if embedding_dim != expected_dim:
-                error = (
-                    f"Invalid embedding dimension: expected {expected_dim}-dimensional "
-                    f"vector, got {embedding_dim}"
+            if dry_run:
+                logger.info(
+                    "Dry run for memory %s from %s: would write 1 row "
+                    "(embedding_dim: %d, type: %s)",
+                    memory_id,
+                    source,
+                    embedding_dim,
+                    memory_type,
                 )
-                logger.warning("Rejecting memory %s: %s", memory_id, error)
                 return {
-                    "status": "failed",
+                    "status": "dry_run",
+                    "dry_run": True,
                     "memory_id": memory_id,
+                    "would_write_rows": 1,
+                    "preview_rows": [_memory_row_preview(prepared.record)],
                     "embedding_dim": embedding_dim,
-                    "error": error,
+                    "source": source,
                 }
-
-            # Extract normalized metadata and provenance.
-            normalized_metadata = _build_memory_metadata(metadata)
-            source = normalized_metadata["source"]
-            memory_type = normalized_metadata["type"]
 
             # Insert into hot store
             logger.info(
@@ -288,29 +476,7 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                 f"(embedding_dim: {embedding_dim}, type: {memory_type})"
             )
 
-            # Use HotRecord model for insertion
-            from typing import cast as _cast
-
-            from akosha.models import HotRecord
-
-            # ``embedding`` is ``list[float] | list[list[float]]`` at the type
-            # level (the latter is unsupported but documented). The width
-            # check above matches a flat vector of the expected width; cast so
-            # HotRecord.embedding (which is typed ``list[float]``) accepts it.
-            record = HotRecord(
-                system_id=source,
-                conversation_id=memory_id,
-                content=text,
-                embedding=_cast("list[float]", embedding),
-                timestamp=datetime.fromisoformat(
-                    metadata.get("created_at", datetime.now(UTC).isoformat())
-                )
-                if metadata
-                else datetime.now(UTC),
-                metadata=normalized_metadata,
-            )
-
-            await hot_store.insert(record)
+            await hot_store.insert(prepared.record)
 
             logger.debug(f"Successfully stored memory {memory_id} in Akosha")
 
@@ -356,6 +522,7 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
     )
     async def akosha_batch_store_memories(
         memories: list[dict[str, Any]],
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Store multiple memories from Session-Buddy in a single batch.
 
@@ -368,6 +535,9 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                 - text (str): Text content
                 - embedding (list[float] | None): Optional embedding
                 - metadata (dict[str, Any] | None): Optional metadata
+            dry_run: When True, validate every memory exactly as a write
+                would and return the rows that would be written without
+                storing any of them.
 
         Returns:
             Dict with batch results:
@@ -379,6 +549,9 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                     "errors": list[dict],
                     "stored_at": str (ISO timestamp)
                 }
+            When ``dry_run=True`` the result carries ``status``
+            ("dry_run" | "partial" | "failed"), ``dry_run: True``,
+            ``preview_rows`` and ``would_write_rows``; ``stored`` is 0.
 
         Example:
             >>> result = await akosha_batch_store_memories(
@@ -420,6 +593,9 @@ def register_session_buddy_tools(registry: FastMCPToolRegistry, hot_store: HotSt
                     "failed": len(memories),
                     "error": "Batch size exceeds maximum of 1000 memories",
                 }
+
+            if dry_run:
+                return _preview_batch(hot_store, memories)
 
             # Process memories
             stored_count = 0
