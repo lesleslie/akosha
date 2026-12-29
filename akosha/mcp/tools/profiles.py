@@ -23,7 +23,7 @@ from mcp_common.tools import ToolProfile
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
 
 MINIMAL_REGISTRATIONS: list[str] = [

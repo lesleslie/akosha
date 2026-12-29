@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypedDict, cast
 
-from fastmcp import FastMCP
+from mcp_common.fastmcp import FastMCP
 
 from akosha import __version__
 from akosha.mcp.oneiric_runtime import report_runtime_to_oneiric

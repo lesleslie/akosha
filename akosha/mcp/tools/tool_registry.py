@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
 
 class ToolCategory(StrEnum):

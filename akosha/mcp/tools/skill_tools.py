@@ -53,7 +53,7 @@ from mcp_common.canonical_schemas.skill import SkillCanonicalSchema
 from mcp_common.skills_tools import build_register_skills_tools
 
 if TYPE_CHECKING:
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
 
 # Catalog lives next to this module so deployment paths stay self-contained.

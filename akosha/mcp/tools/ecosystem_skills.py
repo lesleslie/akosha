@@ -48,7 +48,7 @@ from akosha.mcp.tools.ecosystem_skills_circuit import (
 )
 
 if TYPE_CHECKING:
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
 logger = logging.getLogger(__name__)
 

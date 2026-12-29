@@ -56,7 +56,7 @@ from mcp_common.canonical_schemas.agent import AgentCanonicalSchema
 from mcp_common.signing import SkillsSigner  # re-exported for type compat
 
 if TYPE_CHECKING:
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
 logger = logging.getLogger(__name__)
 

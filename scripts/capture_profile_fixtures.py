@@ -36,7 +36,7 @@ async def _capture(profile: str) -> list[str]:
     # Disable outbound calls to other servers during lifespan startup (best effort)
     os.environ.setdefault("AKOSHA_MCP_URL", "http://127.0.0.1:1/mcp")
 
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
     from akosha.mcp.tools import register_all_tools
 

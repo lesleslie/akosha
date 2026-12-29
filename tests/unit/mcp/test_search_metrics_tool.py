@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from fastmcp import FastMCP
+from mcp_common.fastmcp import FastMCP
 
 from akosha.mcp.server import clear_shared_services, set_shared_hot_store
 from akosha.mcp.tools.otel_span_tools import MAX_PAGE_SIZE, register_otel_span_tools

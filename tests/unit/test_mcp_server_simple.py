@@ -6,7 +6,7 @@ Tests the basic functionality of the FastMCP server implementation.
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastmcp import FastMCP
+from mcp_common.fastmcp import FastMCP
 
 from akosha.mcp.server import APP_NAME, APP_VERSION, __getattr__, create_app
 

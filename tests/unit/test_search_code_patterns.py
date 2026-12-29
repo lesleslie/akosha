@@ -29,8 +29,9 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from fastmcp import Client, FastMCP
+from fastmcp import Client
 from fastmcp.client.transports.memory import FastMCPTransport
+from mcp_common.fastmcp import FastMCP
 
 from akosha.mcp.tools.pycharm_tools import (
     PyCharmMCPAdapter,

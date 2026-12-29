@@ -32,7 +32,7 @@ from akosha.observability.eventbridge_publisher import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
     from akosha.mcp.tools.tool_registry import ToolCategory
 

@@ -17,7 +17,7 @@ class TestServerIntegration:
 
     def test_create_app_instance(self):
         """Test that create_app returns a FastMCP instance."""
-        from fastmcp import FastMCP
+        from mcp_common.fastmcp import FastMCP
 
         app = create_app()
 

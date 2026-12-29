@@ -8,7 +8,7 @@ Tools use validation schemas to ensure input safety and provide clear error mess
 
 Example:
     >>> from akosha.mcp.tools import register_all_tools
-    >>> from fastmcp import FastMCP
+    >>> from mcp_common.fastmcp import FastMCP
     >>> app = FastMCP("my-app")
     >>> register_all_tools(app, embedding_service, analytics_service, graph_builder)
 """
@@ -78,7 +78,7 @@ def register_akosha_tools(
             pass-through while the ranker populator is deferred).
 
     Example:
-        >>> from fastmcp import FastMCP
+        >>> from mcp_common.fastmcp import FastMCP
         >>> from akosha.processing.embeddings import get_embedding_service
         >>> from akosha.processing.analytics import TimeSeriesAnalytics
         >>> from akosha.processing.knowledge_graph import KnowledgeGraphBuilder

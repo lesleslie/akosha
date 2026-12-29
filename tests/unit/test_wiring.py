@@ -70,6 +70,23 @@ def test_server_calls_apply_tool_profile() -> None:
     assert found, "akosha/mcp/server.py must call _apply_tool_profile() or apply_tool_profile()"
 
 
+def test_server_imports_annotated_fastmcp() -> None:
+    """akosha/mcp/server.py must construct mcp_common's annotated FastMCP.
+
+    ``mcp_common.fastmcp.FastMCP`` installs ``ToolAnnotationsTransform`` so
+    every served tool carries the four MCP ``ToolAnnotations`` hints. Importing
+    upstream ``fastmcp.FastMCP`` at the construction site bypasses it.
+    """
+    tree = ast.parse(_server_path().read_text())
+    modules = {
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "FastMCP" for alias in node.names)
+    }
+    assert "mcp_common.fastmcp" in modules
+    assert "fastmcp" not in modules
+
+
 @pytest.mark.parametrize(
     ("profile", "fixture_name"),
     [
@@ -93,7 +110,7 @@ async def test_profile_matches_golden_fixture(
     """
     monkeypatch.setenv("AKOSHA_TOOL_PROFILE", profile)
 
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
 
     from akosha.mcp.tools import register_all_tools
 
@@ -179,7 +196,7 @@ async def test_w0_discover_tools_schema(monkeypatch: pytest.MonkeyPatch) -> None
     """
     monkeypatch.setenv("AKOSHA_TOOL_PROFILE", "minimal")
 
-    from fastmcp import FastMCP
+    from mcp_common.fastmcp import FastMCP
     from mcp_common.tools.dispatch import _apply_tool_profile
 
     from akosha.mcp.tools.profiles import REGISTRATION_MAP
