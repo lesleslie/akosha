@@ -138,6 +138,32 @@ _UNDECODABLE_ERRORS = (_UndecodableBody, DecodeError)
 #: JSON path; a per-character Python loop costs more than the C regex.
 _HEX_ID_RE = re.compile(r"[0-9a-fA-F]+")
 
+#: Task class stamped on a pydantic-ai agent run span. Akosha's
+#: ``akosha_spans_summary(selector=..., task_class=...)`` aggregation keys on
+#: the ``task_class`` column, and pydantic-ai emits no such attribute.
+AGENT_RUN_TASK_CLASS = "agent_run"
+
+#: Span-name prefix pydantic-ai's ``Instrumentation`` gives a run span
+#: (``invoke_agent <agent_name>``).
+_AGENT_RUN_SPAN_NAME = "invoke_agent"
+_AGENT_RUN_SPAN_PREFIX = f"{_AGENT_RUN_SPAN_NAME} "
+
+#: Receiver-promoted ``gen_ai.*`` text attributes -> substrate columns.
+_GEN_AI_TEXT_COLUMNS: dict[str, str] = {
+    "gen_ai.provider.name": "gen_ai_provider_name",
+    "gen_ai.request.model": "gen_ai_request_model",
+    "gen_ai.response.model": "gen_ai_response_model",
+}
+
+#: Receiver-promoted ``gen_ai.*`` token counters -> substrate columns.
+#: The columns are INTEGER, so values are coerced through ``_as_int``:
+#: a stringly-typed counter would fail the whole chunk INSERT and drop
+#: every span in the batch as ``rows_insert_failed``.
+_GEN_AI_TOKEN_COLUMNS: dict[str, str] = {
+    "gen_ai.usage.input_tokens": "gen_ai_usage_input_tokens",
+    "gen_ai.usage.output_tokens": "gen_ai_usage_output_tokens",
+}
+
 
 @dataclass(frozen=True)
 class RowValidationError:
@@ -866,7 +892,7 @@ class OTLPReceiver:
             good = _normalize_row_columns(good)
             try:
                 inserted, deduped = await self._hot_store.insert_spans_substrate(good)
-            except Exception as exc:
+            except Exception:
                 # The write failed, so the rows are gone. What must NOT
                 # happen is the exception escaping: gRPC answers UNKNOWN and
                 # the producer drops the whole batch — every span in it, not
@@ -885,7 +911,10 @@ class OTLPReceiver:
                 self.rows_insert_failed_total += 1
                 self.last_error_at = time.time()
                 otlp_metrics.spans_insert_failed_total.inc()
-                insert_error = f"spans substrate write failed: {exc}"
+                # The exception text stays in the log, never in the response
+                # served to a remote producer: it can echo storage paths and
+                # row contents, and the metric twin already keeps detail local.
+                insert_error = "spans substrate write failed"
                 logger.exception("akosha.otlp_receiver.insert_failed rows=%s", len(good))
 
         if bad:
@@ -1770,21 +1799,8 @@ class _TraceServiceServicer:
         them, and a producer reading them is the signal that a validation
         regression is visible from outside the process.
         """
-        from opentelemetry.proto.collector.trace.v1 import (
-            trace_service_pb2,
-        )
-
         result = await self._receiver._handle_batch(request)
-        return trace_service_pb2.ExportTraceServiceResponse(
-            partial_success=trace_service_pb2.ExportTracePartialSuccess(
-                rejected_spans=result["rejected"],
-                # Non-empty only when the substrate write failed: the
-                # export was answered, but the rows were lost. An empty
-                # message next to a non-zero ``rejected_spans`` is the
-                # normal validation-rejection shape and stays as it was.
-                error_message=result.get("error_message", ""),
-            )
-        )
+        return _trace_export_response(result)
 
 
 def _metrics_export_response(result: dict[str, Any]) -> Any:
@@ -2866,6 +2882,28 @@ def _unrenderable_row(span: Any, exc: Exception) -> dict[str, Any]:
     }
 
 
+def _as_int(value: Any) -> int | None:
+    """Coerce a token counter to an int, or ``None`` when it is not one.
+
+    The substrate columns are INTEGER: a stringly-typed ``"120"`` or a
+    non-numeric value would fail the multi-row chunk INSERT and drop
+    every span in the batch as ``rows_insert_failed``. Booleans are
+    rejected (``True`` is not a token count).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
 def _as_cost(value: Any) -> float | None:
     """Coerce a cost attribute to a finite, non-negative float, or ``None``.
 
@@ -2892,16 +2930,21 @@ def _proto_to_dict(span: Any, resource_attrs: dict[str, str]) -> dict[str, Any]:
     service called "unknown".
     """
     attrs = {_attr_key(a): _attr_value(a) for a in span.attributes}
-    computed_duration_ms = (
-        int(span.end_time_unix_nano) - int(span.start_time_unix_nano)
-    ) / 1_000_000
+    start_ns = int(span.start_time_unix_nano)
+    end_ns = int(span.end_time_unix_nano)
+    # An open span arrives with ``end_time_unix_nano == 0``; (end - start)
+    # would be about -1.7e12 ms and poison every duration/latency aggregate.
+    # An end before the start (clock skew) is unknown for the same purpose.
+    computed_duration_ms: float | None = (
+        (end_ns - start_ns) / 1_000_000 if end_ns > 0 and end_ns >= start_ns else None
+    )
     row: dict[str, Any] = {
         "span_id": _hex(span.span_id),
         "trace_id": _hex(span.trace_id),
         "parent_span_id": _hex(span.parent_span_id),
         "span_name": span.name or "",
-        "start_time_unix_nano": int(span.start_time_unix_nano),
-        "end_time_unix_nano": int(span.end_time_unix_nano),
+        "start_time_unix_nano": start_ns,
+        "end_time_unix_nano": end_ns,
         # The RECEIVER's clock, never the producer's. Spec §15 calls this the
         # cardinal rule: retention sweeps on this column, and a producer whose
         # clock is skewed — or a batch replayed from a queue hours after the
@@ -2931,35 +2974,59 @@ def _proto_to_dict(span: Any, resource_attrs: dict[str, str]) -> dict[str, Any]:
     row["task_class"] = attrs.get("task_class") or attrs.get("task.class")
     row["selector"] = attrs.get("selector")
     row["outcome"] = attrs.get("outcome")
+    # pydantic-ai's Instrumentation names a run span ``invoke_agent <name>``
+    # and records failure on the span status rather than as attributes. Map
+    # it onto the substrate's aggregation vocabulary (task_class/outcome)
+    # here, at the one place those columns are derived, so
+    # ``akosha_spans_summary(task_class="agent_run")`` can see agent runs
+    # without every producer having to carry Akosha's naming.
+    if _is_agent_run_span(row["span_name"]):
+        row["task_class"] = row["task_class"] or AGENT_RUN_TASK_CLASS
+        # An open span (end == 0) has not settled: it is neither success
+        # nor error. Stamping "success" on it would count an in-flight
+        # run in ``scored_outcomes_only`` summaries and — because the
+        # substrate dedups on span_id and skips existing rows —
+        # permanently discard the completed export that carries the real
+        # status (e.g. ERROR).
+        if row["outcome"] is None and end_ns > 0:
+            row["outcome"] = "error" if row["status_code"] == "STATUS_CODE_ERROR" else "success"
     row["latency_ms"] = _as_float(attrs.get("duration_ms"), computed_duration_ms)
     row["duration_ms"] = computed_duration_ms
     row["telemetry_source"] = resource_attrs.get("service.name")
     row["telemetry_source_type"] = resource_attrs.get("telemetry.sdk.language")
 
-    gen_ai = {
-        "gen_ai.provider.name": "gen_ai_provider_name",
-        "gen_ai.request.model": "gen_ai_request_model",
-        "gen_ai.response.model": "gen_ai_response_model",
-        "gen_ai.usage.input_tokens": "gen_ai_usage_input_tokens",
-        "gen_ai.usage.output_tokens": "gen_ai_usage_output_tokens",
-    }
-    has_gen_ai = False
-    for attr_key, column in gen_ai.items():
-        value = attrs.get(attr_key)
-        if value is not None:
-            row[column] = value
-            has_gen_ai = True
-    # Cost: `gen_ai.usage.cost` wins when present and valid; Splitrail emits
-    # `splitrail.cost.usd` instead (and omits it at $0). Both go through
+    # Every row carries every gen_ai column, NULL when absent. The
+    # substrate writer derives the INSERT column list from rows[0], so a
+    # row that omitted these keys would silently drop a later row's
+    # values while still writing that row's has_gen_ai_attrs flag.
+    for attr_key, column in _GEN_AI_TEXT_COLUMNS.items():
+        row[column] = attrs.get(attr_key)
+    for attr_key, column in _GEN_AI_TOKEN_COLUMNS.items():
+        row[column] = _as_int(attrs.get(attr_key))
+    # Cost: `gen_ai.usage.cost` wins when present and valid; Splitrail
+    # emits `splitrail.cost.usd` instead (and omits it at $0) and
+    # pydantic-ai's Instrumentation emits `operation.cost`. All go through
     # `_as_cost` so a NaN/inf/negative/string value is ignored rather than
     # written into the NUMERIC column. (# req: REQ-SPLITRAIL-002)
     cost = _as_cost(attrs.get("gen_ai.usage.cost"))
     if cost is None:
+        # pydantic-ai's Instrumentation emits a chat span's cost as
+        # ``operation.cost``; the column and this receiver's vocabulary use
+        # the ``gen_ai.usage.*`` name. Bridging here, where the column is
+        # written, covers every producer path — including the launchd
+        # launcher's TracerProvider, which a producer-side SpanProcessor
+        # cannot reach.
+        cost = _as_cost(attrs.get("operation.cost"))
+    if cost is None:
         cost = _as_cost(attrs.get("splitrail.cost.usd"))
-    if cost is not None:
-        row["gen_ai_usage_cost"] = cost
-        has_gen_ai = True
-    row["has_gen_ai_attrs"] = has_gen_ai
+    row["gen_ai_usage_cost"] = cost
+    # The flag answers "did this span carry gen_ai.* attributes?" — ANY
+    # gen_ai.* key counts, not only the promoted ones: pydantic-ai's
+    # execute_tool/invoke_agent spans carry only gen_ai.operation.name /
+    # gen_ai.tool.name / gen_ai.agent.name. A valid cost counts too,
+    # because its aliases (operation.cost, splitrail.cost.usd) are bridged
+    # into the gen_ai_usage_cost column.
+    row["has_gen_ai_attrs"] = cost is not None or any(key.startswith("gen_ai.") for key in attrs)
 
     # A dispatch span carries the routing decision that produced it. The
     # boolean exists so a reader can find them with an index scan rather
@@ -3032,6 +3099,15 @@ def _hex(value: Any) -> str | None:
     return bytes(value).hex()
 
 
+def _is_agent_run_span(span_name: str) -> bool:
+    """Whether ``span_name`` is pydantic-ai's ``invoke_agent <name>`` span.
+
+    Matches the unprefixed name too: an empty agent name yields plain
+    ``invoke_agent`` and the run is still an agent run.
+    """
+    return span_name == _AGENT_RUN_SPAN_NAME or span_name.startswith(_AGENT_RUN_SPAN_PREFIX)
+
+
 def _status_name(code: Any) -> str:
     """Map the Status enum onto the substrate's stored names."""
     return {
@@ -3041,7 +3117,7 @@ def _status_name(code: Any) -> str:
     }.get(int(code), "STATUS_CODE_UNSET")
 
 
-def _as_float(value: Any, fallback: float) -> float:
+def _as_float(value: Any, fallback: float | None) -> float | None:
     """Coerce an attribute to float, falling back to the span's own duration.
 
     Producers send ``duration_ms`` as a string often enough that a p99 over
@@ -3049,7 +3125,8 @@ def _as_float(value: Any, fallback: float) -> float:
     returning a number. Falling back to the computed span duration is better
     than NULL: the fitness analyzer treats a missing latency as "no data"
     for the whole pair, when in fact the span's own timestamps were right
-    there.
+    there. A ``None`` fallback means the span's duration is unknown (an open
+    span) and ``None`` is stored rather than a fabricated number.
     """
     if value is None:
         return fallback

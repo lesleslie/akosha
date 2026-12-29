@@ -74,13 +74,16 @@ def _insert(
     service_name: str = "mahavishnu",
     outcome: str = "success",
     received: int = BASE_RECEIVED,
+    gen_ai_provider_name: str | None = None,
+    has_gen_ai_attrs: bool = False,
 ) -> None:
     """Insert one span. ``conn.execute`` is synchronous — never await it."""
     hs.conn.execute(
         "INSERT INTO spans_substrate (span_id, trace_id, service_name, "
         "service_namespace, span_name, start_time_unix_nano, "
-        "received_at_unix_nano, outcome, attributes, resource) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "received_at_unix_nano, outcome, attributes, resource, "
+        "gen_ai_provider_name, has_gen_ai_attrs) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         [
             span_id,
             f"trace-{span_id}",
@@ -92,6 +95,8 @@ def _insert(
             outcome,
             json.dumps({"k": "v"}),
             json.dumps({"service.name": service_name}),
+            gen_ai_provider_name,
+            has_gen_ai_attrs,
         ],
     )
 
@@ -150,6 +155,29 @@ async def test_filters_are_applied(app: FastMCP, store: HotStore) -> None:
 
     assert [h["span_id"] for h in await _call(app, outcome="error")] == ["s2"]
     assert [h["span_id"] for h in await _call(app, service_name="session-buddy")] == ["s3"]
+
+
+@pytest.mark.asyncio
+async def test_gen_ai_columns_are_projected_and_filterable(
+    app: FastMCP,
+    store: HotStore,
+) -> None:
+    """The six gen_ai_* columns are read back, and has_gen_ai_attrs filters.
+
+    Without the projection the receiver's gen_ai columns were write-only:
+    rows landed and no query could see them.
+    """
+    _insert(store, "llm", gen_ai_provider_name="minimax", has_gen_ai_attrs=True)
+    _insert(store, "plain")
+
+    hits = await _call(app, has_gen_ai_attrs=True)
+    assert [h["span_id"] for h in hits] == ["llm"]
+    assert hits[0]["gen_ai_provider_name"] == "minimax"
+    assert hits[0]["gen_ai_request_model"] is None
+    assert hits[0]["gen_ai_usage_cost"] is None
+
+    assert [h["span_id"] for h in await _call(app, has_gen_ai_attrs=False)] == ["plain"]
+    assert len(await _call(app)) == 2
 
 
 @pytest.mark.asyncio

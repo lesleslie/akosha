@@ -188,6 +188,62 @@ async def test_search_ties_on_received_at_still_page_completely(
 
 
 @pytest.mark.asyncio
+async def test_search_projects_the_gen_ai_columns_and_filters_on_the_flag(
+    store: HotStore,
+) -> None:
+    """The six gen_ai_* columns are write-only unless SpanHit reads them.
+
+    ``has_gen_ai_attrs`` is the receiver's boolean flag; filtering on the
+    column avoids a JSON scan over ``attributes`` on every row.
+    """
+    store.conn.execute(
+        "INSERT INTO spans_substrate (span_id, trace_id, service_name, "
+        "service_namespace, span_name, start_time_unix_nano, "
+        "received_at_unix_nano, attributes, resource, gen_ai_provider_name, "
+        "gen_ai_request_model, gen_ai_response_model, "
+        "gen_ai_usage_input_tokens, gen_ai_usage_output_tokens, "
+        "gen_ai_usage_cost, has_gen_ai_attrs) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            "llm",
+            "trace-llm",
+            "mahavishnu",
+            "bodai",
+            "chat minimax-M4",
+            1,
+            BASE_RECEIVED,
+            json.dumps({"k": "v"}),
+            json.dumps({"service.name": "mahavishnu"}),
+            "minimax",
+            "minimax-M4",
+            "minimax-M4",
+            120,
+            45,
+            0.0125,
+            True,
+        ],
+    )
+    _insert(store, "plain", received=BASE_RECEIVED + 1)
+
+    q = SpanQuery(store)
+    flagged = await q.search(has_gen_ai_attrs=True, limit=10)
+    assert [h.span_id for h in flagged] == ["llm"]
+    hit = flagged[0]
+    assert hit.gen_ai_provider_name == "minimax"
+    assert hit.gen_ai_request_model == "minimax-M4"
+    assert hit.gen_ai_response_model == "minimax-M4"
+    assert hit.gen_ai_usage_input_tokens == 120
+    assert hit.gen_ai_usage_output_tokens == 45
+    assert hit.gen_ai_usage_cost == pytest.approx(0.0125)
+
+    plain = await q.search(has_gen_ai_attrs=False, limit=10)
+    assert [h.span_id for h in plain] == ["plain"]
+    assert plain[0].gen_ai_provider_name is None
+
+    assert len(await q.search(limit=10)) == 2
+
+
+@pytest.mark.asyncio
 async def test_search_filters_are_applied(store: HotStore) -> None:
     _insert(store, "keep", outcome="error", received=BASE_RECEIVED + 2)
     _insert(store, "drop", outcome="success", received=BASE_RECEIVED + 1)

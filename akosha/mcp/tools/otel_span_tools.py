@@ -84,6 +84,7 @@ def register_otel_span_tools(app: Any) -> None:
         since_unix_nano: int | None = None,
         until_unix_nano: int | None = None,
         trace_id: str | None = None,
+        has_gen_ai_attrs: bool | None = None,
         limit: int = DEFAULT_PAGE_SIZE,
         cursor: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -92,6 +93,9 @@ def register_otel_span_tools(app: Any) -> None:
         Filters are exact-match and all optional; an omitted filter is not
         applied. ``since_unix_nano`` is inclusive, ``until_unix_nano``
         exclusive, both against ``received_at_unix_nano`` (not span start).
+        ``has_gen_ai_attrs`` selects spans that carried any ``gen_ai.*``
+        attribute or a cost alias bridged into ``gen_ai_usage_cost``
+        (``True``) or did not (``False``).
 
         Pagination is keyset-based. To fetch the next page, pass a ``cursor``
         built from the last row of this one as
@@ -104,9 +108,11 @@ def register_otel_span_tools(app: Any) -> None:
         ``limit`` is clamped to [1, 500].
 
         Returns:
-            The matching spans, newest first, as dicts. An empty list means
-            nothing matched, which includes the case where no spans have been
-            received yet — it is never an error.
+            The matching spans, newest first, as dicts. Each row carries the
+            six receiver-promoted ``gen_ai_*`` columns (provider/model, token
+            usage, cost). An empty list means nothing matched, which includes
+            the case where no spans have been received yet — it is never an
+            error.
         """
         # Imported here, not at module scope: ``akosha.mcp.server`` reaches
         # this module through the profile dispatch (profiles -> group_registers
@@ -126,6 +132,7 @@ def register_otel_span_tools(app: Any) -> None:
             since_unix_nano=since_unix_nano,
             until_unix_nano=until_unix_nano,
             trace_id=trace_id,
+            has_gen_ai_attrs=has_gen_ai_attrs,
             limit=page,
             cursor=_parse_cursor(cursor),
         )

@@ -76,6 +76,7 @@ def _request(
     service_namespace: str | None = "bodai",
     span_name: str = "unit-test-span",
     start: int = 1_000_000_000,
+    end: int | None = None,
     status_code: int = 1,
     span_attrs: list[Any] | None = None,
 ) -> Any:
@@ -99,7 +100,7 @@ def _request(
                                 span_id=span_id,
                                 name=span_name,
                                 start_time_unix_nano=start,
-                                end_time_unix_nano=start + 5_000_000,
+                                end_time_unix_nano=start + 5_000_000 if end is None else end,
                                 status=trace_pb2.Status(code=status_code),
                                 attributes=span_attrs or [],
                             )
@@ -378,10 +379,12 @@ async def test_latency_falls_back_to_the_span_duration_when_unparseable(
 
 
 async def test_gen_ai_columns_are_promoted_and_flagged(receiver: OTLPReceiver) -> None:
-    """``has_gen_ai_attrs`` exists so readers can index-scan, not JSON-scan.
+    """``has_gen_ai_attrs`` exists so the read path filters on a boolean,
+    not a JSON scan over ``attributes``.
 
-    A boolean the read path can filter on beats a JSON-contains over every
-    row ever ingested.
+    A boolean the read path can filter on beats JSON-contains over every
+    row ever ingested. DuckDB has no secondary index here; the filter is
+    still a scan, but one that never parses the JSON blob.
     """
     request = _request(
         span_attrs=[
@@ -404,9 +407,337 @@ async def test_gen_ai_columns_are_promoted_and_flagged(receiver: OTLPReceiver) -
 async def test_a_span_with_no_gen_ai_attrs_is_not_flagged(
     receiver: OTLPReceiver,
 ) -> None:
-    """The flag must be False, not NULL — an index scan on NULL misses."""
+    """The flag must be False, not NULL — a NULL flag escapes both filters."""
     await receiver._handle_batch(_request())
     assert _stored(receiver, "SELECT has_gen_ai_attrs FROM spans_substrate")[0][0] is False
+
+
+async def test_any_gen_ai_attribute_sets_the_flag(receiver: OTLPReceiver) -> None:
+    """The flag follows ``gen_ai.*`` presence, not only the promoted columns.
+
+    pydantic-ai's ``execute_tool``/``invoke_agent`` spans carry only
+    ``gen_ai.operation.name`` / ``gen_ai.tool.name`` / ``gen_ai.agent.name``
+    and no promotable value; they must still be selectable with
+    ``has_gen_ai_attrs=True``.
+    """
+    request = _request(
+        span_name="execute_tool search",
+        span_attrs=[
+            common_pb2.KeyValue(key="gen_ai.operation.name", value=_sv("execute_tool")),
+            common_pb2.KeyValue(key="gen_ai.tool.name", value=_sv("search")),
+        ],
+    )
+    await receiver._handle_batch(request)
+    assert _stored(receiver, "SELECT has_gen_ai_attrs FROM spans_substrate")[0][0] is True
+
+
+async def test_operation_cost_is_bridged_to_the_gen_ai_usage_cost_column(
+    receiver: OTLPReceiver,
+) -> None:
+    """pydantic-ai emits ``operation.cost``; the column reads gen_ai.usage.cost.
+
+    Bridged at ingest because the launchd path's TracerProvider belongs to
+    mcp-common, so a producer-side SpanProcessor cannot reach it.
+    """
+    request = _request(
+        span_name="chat minimax-M4",
+        span_attrs=[
+            common_pb2.KeyValue(
+                key="operation.cost",
+                value=common_pb2.AnyValue(double_value=0.0125),
+            ),
+        ],
+    )
+    await receiver._handle_batch(request)
+    cost, flagged = _stored(
+        receiver,
+        "SELECT gen_ai_usage_cost, has_gen_ai_attrs FROM spans_substrate",
+    )[0]
+    assert float(cost) == pytest.approx(0.0125)
+    assert flagged is True
+
+
+async def test_gen_ai_usage_cost_wins_over_the_operation_cost_alias(
+    receiver: OTLPReceiver,
+) -> None:
+    """An explicit gen_ai.usage.cost is never overwritten by the alias."""
+    request = _request(
+        span_name="chat minimax-M4",
+        span_attrs=[
+            common_pb2.KeyValue(
+                key="gen_ai.usage.cost",
+                value=common_pb2.AnyValue(double_value=0.5),
+            ),
+            common_pb2.KeyValue(
+                key="operation.cost",
+                value=common_pb2.AnyValue(double_value=0.1),
+            ),
+        ],
+    )
+    await receiver._handle_batch(request)
+    cost = _stored(receiver, "SELECT gen_ai_usage_cost FROM spans_substrate")[0][0]
+    assert float(cost) == pytest.approx(0.5)
+
+
+async def test_invoke_agent_span_gets_agent_run_task_class_and_outcome(
+    receiver: OTLPReceiver,
+) -> None:
+    """An agent run joins the summary vocabulary without producer help.
+
+    pydantic-ai's ``invoke_agent <name>`` span carries neither ``task.class``
+    nor ``outcome``; a failed run is recorded on the span status instead.
+    """
+    await receiver._handle_batch(_request(span_name="invoke_agent mahavishnu", status_code=1))
+    await receiver._handle_batch(_request(span_name="chat minimax-M4", span_id=b"\x03" * 8))
+    await receiver._handle_batch(
+        _request(
+            span_name="invoke_agent mahavishnu",
+            span_id=b"\x04" * 8,
+            status_code=2,
+        )
+    )
+    rows = _stored(
+        receiver,
+        "SELECT span_name, task_class, outcome FROM spans_substrate ORDER BY span_id",
+    )
+    assert rows[0] == ("invoke_agent mahavishnu", "agent_run", "success")
+    assert rows[1] == ("chat minimax-M4", None, None)
+    assert rows[2] == ("invoke_agent mahavishnu", "agent_run", "error")
+
+
+async def test_an_in_flight_invoke_agent_span_is_not_scored_success(
+    receiver: OTLPReceiver,
+) -> None:
+    """An unsettled run (end == 0) is neither success nor error.
+
+    Stamping ``success`` from status UNSET would count an in-flight run in
+    ``akosha_spans_summary(scored_outcomes_only=True)``, and because the
+    substrate dedups on span_id and skips existing rows, the completed
+    export carrying status ERROR would be discarded for good.
+    """
+    await receiver._handle_batch(_request(span_name="invoke_agent mahavishnu", end=0))
+    row = _stored(receiver, "SELECT task_class, outcome FROM spans_substrate")[0]
+    assert row == ("agent_run", None)
+
+
+async def test_the_read_path_sees_a_gen_ai_chat_span(
+    receiver: OTLPReceiver,
+) -> None:
+    """End-to-end: receiver -> SpanQuery, for the gen_ai columns and flag.
+
+    A producer's gen_ai.* attributes were write-only before SpanQuery
+    projected them; "the columns are populated" was provable only by SQL.
+    """
+    from akosha.storage.span_query import SpanQuery
+
+    request = _request(
+        span_name="chat minimax-M4",
+        span_attrs=[
+            common_pb2.KeyValue(key="gen_ai.provider.name", value=_sv("minimax")),
+            common_pb2.KeyValue(key="gen_ai.request.model", value=_sv("minimax-M4")),
+            common_pb2.KeyValue(
+                key="gen_ai.usage.input_tokens",
+                value=common_pb2.AnyValue(int_value=120),
+            ),
+            common_pb2.KeyValue(
+                key="gen_ai.usage.output_tokens",
+                value=common_pb2.AnyValue(int_value=45),
+            ),
+            common_pb2.KeyValue(
+                key="operation.cost",
+                value=common_pb2.AnyValue(double_value=0.0125),
+            ),
+        ],
+    )
+    await receiver._handle_batch(request)
+
+    hits = await SpanQuery(receiver._hot_store).search(has_gen_ai_attrs=True, limit=10)
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit.span_name == "chat minimax-M4"
+    assert hit.gen_ai_provider_name == "minimax"
+    assert hit.gen_ai_request_model == "minimax-M4"
+    assert hit.gen_ai_usage_input_tokens == 120
+    assert hit.gen_ai_usage_output_tokens == 45
+    assert hit.gen_ai_usage_cost == pytest.approx(0.0125)
+    assert _stored(receiver, "SELECT count(*) FROM _dlq_rows")[0][0] == 0
+
+
+def _multi_span_request(spans: list[trace_pb2.Span]) -> Any:
+    """One Export RPC carrying several spans in a single ScopeSpans."""
+    return trace_service_pb2.ExportTraceServiceRequest(
+        resource_spans=[
+            trace_pb2.ResourceSpans(
+                resource=resource_pb2.Resource(
+                    attributes=[
+                        common_pb2.KeyValue(key="service.name", value=_sv("mahavishnu")),
+                        common_pb2.KeyValue(key="service.namespace", value=_sv("bodai")),
+                    ]
+                ),
+                scope_spans=[trace_pb2.ScopeSpans(spans=spans)],
+            )
+        ]
+    )
+
+
+def _span_message(
+    span_id: bytes,
+    name: str,
+    attrs: list[Any] | None = None,
+) -> trace_pb2.Span:
+    return trace_pb2.Span(
+        trace_id=b"\x01" * 16,
+        span_id=span_id,
+        name=name,
+        start_time_unix_nano=1_000_000_000,
+        end_time_unix_nano=1_005_000_000,
+        status=trace_pb2.Status(code=1),
+        attributes=attrs or [],
+    )
+
+
+async def test_a_mixed_batch_keeps_the_later_span_gen_ai_values(
+    receiver: OTLPReceiver,
+) -> None:
+    """A batch's INSERT column list comes from ``rows[0]``.
+
+    The substrate writer takes ``columns = list(rows[0].keys())`` and fills
+    each row with ``row.get(c)``. A first span with no gen_ai attributes
+    used to shrink the key set for the whole batch, silently dropping the
+    second span's gen_ai_request_model / usage_* values while still writing
+    its has_gen_ai_attrs=True.
+    """
+    from akosha.storage.span_query import SpanQuery
+
+    plain = _span_message(b"\x10" * 8, "chat openai")
+    gen_ai = _span_message(
+        b"\x11" * 8,
+        "chat minimax-M4",
+        [
+            common_pb2.KeyValue(key="gen_ai.provider.name", value=_sv("minimax")),
+            common_pb2.KeyValue(key="gen_ai.request.model", value=_sv("minimax-M4")),
+            common_pb2.KeyValue(
+                key="gen_ai.usage.input_tokens", value=common_pb2.AnyValue(int_value=120)
+            ),
+            common_pb2.KeyValue(
+                key="gen_ai.usage.output_tokens", value=common_pb2.AnyValue(int_value=45)
+            ),
+            common_pb2.KeyValue(
+                key="operation.cost", value=common_pb2.AnyValue(double_value=0.0125)
+            ),
+        ],
+    )
+    result = await receiver._handle_batch(_multi_span_request([plain, gen_ai]))
+    assert result["inserted"] == 2
+
+    stored = _stored(
+        receiver,
+        "SELECT span_name, gen_ai_provider_name, gen_ai_request_model, "
+        "gen_ai_usage_input_tokens, gen_ai_usage_output_tokens, "
+        "gen_ai_usage_cost, has_gen_ai_attrs FROM spans_substrate ORDER BY span_id",
+    )
+    assert stored[0] == ("chat openai", None, None, None, None, None, False)
+    assert stored[1][0] == "chat minimax-M4"
+    assert stored[1][1] == "minimax"
+    assert stored[1][2] == "minimax-M4"
+    assert stored[1][3] == 120
+    assert stored[1][4] == 45
+    assert float(stored[1][5]) == pytest.approx(0.0125)
+    assert stored[1][6] is True
+
+    hits = await SpanQuery(receiver._hot_store).search(has_gen_ai_attrs=True, limit=10)
+    assert [h.span_name for h in hits] == ["chat minimax-M4"]
+    assert hits[0].gen_ai_request_model == "minimax-M4"
+
+
+async def test_stringly_typed_gen_ai_values_do_not_fail_the_chunk_insert(
+    receiver: OTLPReceiver,
+) -> None:
+    """A bad gen_ai value must not drop every span in the chunk.
+
+    The substrate writes a chunk as ONE multi-row INSERT, so a string token
+    counter or cost fails the whole chunk as ``rows_insert_failed``. Token
+    counters are coerced through ``_as_int`` (garbage becomes NULL); cost
+    goes through ``_as_cost`` (an invalid string is ignored, per
+    REQ-SPLITRAIL-002) rather than failing the batch.
+    """
+    bad = _span_message(
+        b"\x20" * 8,
+        "chat minimax-M4",
+        [
+            common_pb2.KeyValue(key="gen_ai.usage.input_tokens", value=_sv("120")),
+            common_pb2.KeyValue(key="gen_ai.usage.output_tokens", value=_sv("not-a-number")),
+            common_pb2.KeyValue(key="gen_ai.usage.cost", value=_sv("0.0125")),
+        ],
+    )
+    good = _span_message(
+        b"\x21" * 8,
+        "chat minimax-M4",
+        [common_pb2.KeyValue(key="gen_ai.request.model", value=_sv("minimax-M4"))],
+    )
+    result = await receiver._handle_batch(_multi_span_request([bad, good]))
+    assert result["inserted"] == 2
+    rows = _stored(
+        receiver,
+        "SELECT gen_ai_usage_input_tokens, gen_ai_usage_output_tokens, "
+        "gen_ai_usage_cost, gen_ai_request_model FROM spans_substrate ORDER BY span_id",
+    )
+    assert rows[0] == (120, None, None, None)
+    assert rows[1] == (None, None, None, "minimax-M4")
+
+
+async def test_an_open_span_stores_null_duration_instead_of_a_negative_one(
+    receiver: OTLPReceiver,
+) -> None:
+    """An unfinished span arrives with ``end_time_unix_nano == 0``.
+
+    ``(end - start)`` would be about -1.7e12 ms and poison every duration
+    and latency aggregate; unknown duration is NULL, not a fabricated number.
+    An explicit ``duration_ms`` attribute still wins.
+    """
+    await receiver._handle_batch(_request(end=0))
+    await receiver._handle_batch(
+        _request(
+            span_id=b"\x04" * 8,
+            end=0,
+            span_attrs=[common_pb2.KeyValue(key="duration_ms", value=_sv("42.5"))],
+        )
+    )
+    rows = _stored(
+        receiver,
+        "SELECT latency_ms, duration_ms FROM spans_substrate ORDER BY span_id",
+    )
+    assert rows[0] == (None, None)
+    assert rows[1][0] == pytest.approx(42.5)
+    assert rows[1][1] is None
+
+
+async def test_the_http_traces_route_reports_a_store_write_failure(
+    receiver: OTLPReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP producers must be told a lost batch, as gRPC producers are.
+
+    The route used to discard ``_handle_http``'s result and return an empty
+    ``ExportTraceServiceResponse`` with a clean 200, so an HTTP producer saw
+    success while the receiver threw the span away.
+    """
+    from starlette.testclient import TestClient
+
+    async def _boom(_rows: list[dict[str, Any]]) -> tuple[int, int]:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(receiver._hot_store, "insert_spans_substrate", _boom)
+    client = TestClient(receiver._build_http_app())
+    response = client.post(
+        "/v1/traces",
+        content=_request().SerializeToString(),
+        headers={"content-type": "application/x-protobuf"},
+    )
+    assert response.status_code == 200
+    payload = trace_service_pb2.ExportTraceServiceResponse()
+    payload.ParseFromString(response.content)
+    assert "spans substrate write failed" in payload.partial_success.error_message
+    assert "database is locked" not in payload.partial_success.error_message
 
 
 async def test_the_span_query_actually_finds_a_receiver_row(
@@ -712,6 +1043,7 @@ async def test_the_trace_servicer_reports_a_store_write_failure(
     response = await _TraceServiceServicer(receiver).Export(_request(), None)
     assert response.partial_success.rejected_spans == 0
     assert "spans substrate write failed" in response.partial_success.error_message
+    assert "database is locked" not in response.partial_success.error_message
 
 
 async def test_a_clean_export_still_reports_an_empty_error_message(

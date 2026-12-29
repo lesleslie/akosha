@@ -36,6 +36,14 @@ class SpanHit(BaseModel):
     duration_ms: float | None
     outcome: str | None
     attributes: dict[str, Any]
+    # The receiver promotes these six from `gen_ai.*` attributes; they are
+    # populated at OTLP ingest and NULL on any span that never carried them.
+    gen_ai_provider_name: str | None = None
+    gen_ai_request_model: str | None = None
+    gen_ai_response_model: str | None = None
+    gen_ai_usage_input_tokens: int | None = None
+    gen_ai_usage_output_tokens: int | None = None
+    gen_ai_usage_cost: float | None = None
 
 
 class SpanSummary(BaseModel):
@@ -49,7 +57,9 @@ class SpanSummary(BaseModel):
 _SELECT_COLS = (
     "span_id, trace_id, parent_span_id, service_name, service_namespace, "
     "span_name, start_time_unix_nano, received_at_unix_nano, duration_ms, "
-    "outcome, attributes"
+    "outcome, attributes, gen_ai_provider_name, gen_ai_request_model, "
+    "gen_ai_response_model, gen_ai_usage_input_tokens, "
+    "gen_ai_usage_output_tokens, gen_ai_usage_cost"
 )
 
 # ORDER BY includes span_id so the keyset cursor is total. A batch stamps the
@@ -96,6 +106,12 @@ def _to_hit(row: tuple) -> SpanHit:
         duration_ms=row[8],
         outcome=row[9],
         attributes=_coerce_json(row[10]),
+        gen_ai_provider_name=row[11],
+        gen_ai_request_model=row[12],
+        gen_ai_response_model=row[13],
+        gen_ai_usage_input_tokens=row[14],
+        gen_ai_usage_output_tokens=row[15],
+        gen_ai_usage_cost=None if row[16] is None else float(row[16]),
     )
 
 
@@ -139,6 +155,7 @@ class SpanQuery:
         since_unix_nano: int | None = None,
         until_unix_nano: int | None = None,
         trace_id: str | None = None,
+        has_gen_ai_attrs: bool | None = None,
         limit: int = 50,
         cursor: tuple[int, str] | None = None,
     ) -> list[SpanHit]:
@@ -151,6 +168,11 @@ class SpanQuery:
             since_unix_nano: Inclusive lower bound on ``received_at_unix_nano``.
             until_unix_nano: Exclusive upper bound.
             trace_id: Exact match.
+            has_gen_ai_attrs: Match the receiver's flag for spans that
+                carried any ``gen_ai.*`` attribute or a cost alias
+                (``operation.cost`` / ``splitrail.cost.usd``) bridged
+                into ``gen_ai_usage_cost`` (``True``) or did not
+                (``False``). ``None`` leaves the filter off.
             limit: Page size; must be >= 1.
             cursor: ``(received_at_unix_nano, span_id)`` from the previous
                 page's last row. Omit for the first page.
@@ -184,6 +206,9 @@ class SpanQuery:
         if trace_id is not None:
             conditions.append("trace_id = ?")
             params.append(trace_id)
+        if has_gen_ai_attrs is not None:
+            conditions.append("has_gen_ai_attrs = ?")
+            params.append(has_gen_ai_attrs)
         if cursor is not None:
             # Row-value comparison: total order over (received, span_id), so
             # ties on received_at page correctly instead of looping forever.

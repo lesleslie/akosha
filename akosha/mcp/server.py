@@ -780,7 +780,13 @@ def _otel_receiver_feed() -> _OtelReceiverFeed:
     # this cannot happen; see OTLPReceiver.cycles_total.
     receiver_cycles = _count_or_zero(getattr(_otel_receiver, "cycles_total", 0))
     receiver_batches = _count_or_zero(getattr(_otel_receiver, "batches_total", 0))
-    receiver_errors = _count_or_zero(getattr(_otel_receiver, "dlq_insert_failed_total", 0))
+    # Both counters are data loss: ``dlq_insert_failed_total`` is the
+    # quarantine write failing (rejected rows lost), ``rows_insert_failed_total``
+    # the substrate write failing (good rows lost). An operator reading only
+    # one of them would miss half an outage.
+    dlq_errors = _count_or_zero(getattr(_otel_receiver, "dlq_insert_failed_total", 0))
+    store_errors = _count_or_zero(getattr(_otel_receiver, "rows_insert_failed_total", 0))
+    receiver_errors = dlq_errors + store_errors
     receiver_last_batch = _epoch_or_none(getattr(_otel_receiver, "last_batch_at", None))
     receiver_last_error = _epoch_or_none(getattr(_otel_receiver, "last_error_at", None))
     return _OtelReceiverFeed(

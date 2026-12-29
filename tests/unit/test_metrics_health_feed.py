@@ -195,6 +195,25 @@ async def test_otel_feed_tracks_receiver_running_state(
     assert server_mod._otel_receiver_feed().running is False
 
 
+@pytest.mark.asyncio
+async def test_the_otel_feed_sums_both_receiver_failure_counters(
+    started_receiver: OTLPReceiver,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A substrate write outage must not report errors_total=0.
+
+    ``dlq_insert_failed_total`` is the quarantine write failing and
+    ``rows_insert_failed_total`` the substrate write failing; both are data
+    loss, and the feed read only the former.
+    """
+    from akosha.mcp import server as server_mod
+
+    started_receiver.dlq_insert_failed_total = 2
+    started_receiver.rows_insert_failed_total = 3
+    monkeypatch.setattr(server_mod, "get_shared_otel_receiver", lambda: started_receiver)
+    assert server_mod._otel_receiver_feed().errors_total == 5
+
+
 async def test_a_broken_substrate_degrades_the_feed(
     started_receiver: OTLPReceiver,
     store: HotStore,
