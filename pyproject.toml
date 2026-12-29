@@ -302,12 +302,20 @@ python_version = "3.14"
 
 
 [tool.creosote]
+paths = ["akosha"]
 exclude_deps = [
     "tenacity",
     "structlog",
     "circuitbreaker",
     "pybreaker",
     "pydantic-settings",
+    # fastmcp: source imports come through `mcp_common.fastmcp`, so the
+    # only `fastmcp` reference creosote sees is the optional rate-limiting
+    # probe via `importlib.util.find_spec` in `akosha/mcp/server.py`.
+    # It stays a direct dependency (not transitive via mcp-common) because
+    # the MCP tests import `fastmcp.Client` and `FastMCPTransport`, and the
+    # project pins the server framework directly (`>=4.0.0,<5`).
+    "fastmcp",
 ]
 
 
