@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0] - 2026-12-28
+
+### Added
+
+- Use Voyage AI for Akosha embeddings
+
+### Changed
+
+- embeddings: Keep embedding chain order for Voyage fallback
+
+### Documentation
+
+- schema: Add repo-local topic vocabulary supplement
+
+### Internal
+
+- hostint: Remove Claude merge adapter for Phase 5
+- instructions: Remove repository-level CLAUDE.md/QWEN.md files
+
 ## [0.30.0] - 2026-12-27
 
 ### Changed
