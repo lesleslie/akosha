@@ -140,9 +140,15 @@ class PgvectorWarmStore:
             self._embedding_dimension = _DEFAULT_LEGACY_DIMENSION
         else:
             self._embedding_dimension = embedding_dimension
+        embedding_service = None
+        if embedding_model is None:
+            from akosha.processing.embeddings import get_embedding_service
+
+            embedding_service = get_embedding_service()
         self._embedding_space: EmbeddingSpace = resolve_embedding_space(
             embedding_dim=self._embedding_dimension,
             embedding_model=embedding_model,
+            embedding_service=embedding_service,
         )
         self._shard_router = shard_router or self._build_default_router(shard_count)
         self._adapters: dict[int, PgvectorAdapter] = {}

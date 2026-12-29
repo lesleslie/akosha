@@ -64,17 +64,21 @@ class HotStore(DuckdbHotStore):
     ) -> None:
         # Resolve AkoSHA's smarter embedding dim before delegating so
         # the schema dim matches the active backend.
+        embedding_service = None
+        if embedding_dim is None or embedding_model is None:
+            from akosha.processing.embeddings import get_embedding_service
+
+            embedding_service = get_embedding_service()
         if embedding_dim is None:
             # Pass the live embedding service so ``resolve_embedding_dim``
             # returns the post-init dim. Without it the resolver falls back
             # to DEFAULT_DIMENSION = 1024 and the schema is locked to the
             # wrong size, breaking OtelTraceIngester.insert.
-            from akosha.processing.embeddings import get_embedding_service
-
-            embedding_dim = resolve_embedding_dim(get_embedding_service())
+            embedding_dim = resolve_embedding_dim(embedding_service)
         self._embedding_space = resolve_embedding_space(
             embedding_dim=embedding_dim,
             embedding_model=embedding_model,
+            embedding_service=embedding_service,
         )
         super().__init__(
             database_path=database_path,
