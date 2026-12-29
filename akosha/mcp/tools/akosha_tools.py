@@ -41,6 +41,7 @@ from akosha.mcp.validation import (
     validate_request,
 )
 from akosha.observability import record_counter
+from akosha.processing.relevance_decay import apply_relevance_decay
 from akosha.processing.rerank import resolve_rerank_stage
 from akosha.security import require_auth
 
@@ -351,8 +352,17 @@ def register_search_tools(
                     - system_id (str): Source system identifier
                     - conversation_id (str): Conversation identifier
                     - content (str): Relevant content snippet
-                    - similarity (float): Semantic similarity score (0-1)
+                    - similarity (float): Raw semantic similarity score (0-1)
+                    - score (float | None): Ranking score after the shared
+                      per-category relevance half-life factor
+                      (``similarity * decay_factor``, or the fused ``score``
+                      decayed when Phase 2 fusion supplies one)
                     - timestamp (str): ISO timestamp of conversation
+                    - decay_policy_id (str): Shared half-life id that ranked
+                      this row (e.g. ``sessions-5d``)
+                    - decay_factor (float): Computed ``0.5 ** (age /
+                      half_life)`` factor applied to this row. Ranking only:
+                      decay never removes or expires a row.
                 - mode (str): "real" or "fallback" embedding mode
                 - rerank (dict): Rerank stage metadata —
                   ``{"model": str, "applied": bool, "reordered": bool}``.
@@ -396,7 +406,7 @@ def register_search_tools(
         query_embedding = query_vec.tolist() if hasattr(query_vec, "tolist") else list(query_vec)
 
         mode = "fallback"
-        results: list[dict[str, Any]] = []
+        raw_results: list[dict[str, Any]] = []
         if hot_store is not None:
             try:
                 # Filter to websocket invocations (system_id="mahavishnu"); ignore
@@ -409,44 +419,59 @@ def register_search_tools(
                     limit=limit,
                     threshold=threshold,
                 )
-                results = [
-                    {
-                        "system_id": r["system_id"],
-                        "conversation_id": r["conversation_id"],
-                        "content": r["content"],
-                        "similarity": r.get("similarity"),
-                        "timestamp": (
-                            r["timestamp"].isoformat()
-                            if hasattr(r["timestamp"], "isoformat")
-                            else r["timestamp"]
-                        ),
-                    }
-                    for r in raw_results
-                ]
-                # Only flip ``mode`` to ``"real"`` when we actually surfaced
-                # rows. Empty result sets are indistinguishable from
-                # "store online but no data" — treat as informational.
-                if results:
-                    mode = "real"
             except Exception as exc:  # noqa: BLE001, RUF100 - mcp_tool_handler: hot-store query failure falls back to empty search results
                 logger.warning("akosha_search_all_systems: hot_store query failed: %s", exc)
                 mode = "fallback"
 
+        # Relevance half-life decay (Phase 3, REQ-FLEETMEM-003): a ranking
+        # score factor applied after retrieval/fusion and before the rerank
+        # stage truncates to ``top_k``. It multiplies the score only and never
+        # removes a row — see akosha/processing/relevance_decay.py for the
+        # ordering and the shared Oneiric policy table. Applied to the raw
+        # rows so a record's own metadata can select a shared category.
+        decayed_results = apply_relevance_decay(raw_results)
+        results = [
+            {
+                "system_id": r["system_id"],
+                "conversation_id": r["conversation_id"],
+                "content": r["content"],
+                "similarity": r.get("similarity"),
+                "score": r.get("score"),
+                "timestamp": (
+                    r["timestamp"].isoformat()
+                    if hasattr(r["timestamp"], "isoformat")
+                    else r["timestamp"]
+                ),
+                "decay_policy_id": r["decay_policy_id"],
+                "decay_factor": r["decay_factor"],
+            }
+            for r in decayed_results
+        ]
+        # Only flip ``mode`` to ``"real"`` when we actually surfaced rows.
+        # Empty result sets are indistinguishable from "store online but no
+        # data" — treat as informational.
+        if results:
+            mode = "real"
+
         if not results:
             # Informational fallback — never return the hard-coded mock.
-            results = [
-                {
-                    "system_id": "mahavishnu",
-                    "conversation_id": "none",
-                    "content": (
-                        "No websocket invocations indexed yet. Ensure the "
-                        "WebSocketInvocationsSubscriber is enabled and "
-                        "Mahavishnu has emitted audit rows."
-                    ),
-                    "similarity": None,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                }
-            ]
+            # Decayed like any other row so every returned row carries its
+            # half-life id and factor.
+            results = apply_relevance_decay(
+                [
+                    {
+                        "system_id": "mahavishnu",
+                        "conversation_id": "none",
+                        "content": (
+                            "No websocket invocations indexed yet. Ensure the "
+                            "WebSocketInvocationsSubscriber is enabled and "
+                            "Mahavishnu has emitted audit rows."
+                        ),
+                        "similarity": None,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            )
 
         # Rerank stage (fleet standardisation §3.4): pass-through today, but
         # the stage boundary and its observability fields are always present.

@@ -222,6 +222,30 @@ search_result_count: Histogram = Histogram(
 )
 
 
+# ============================================================================
+# Relevance Decay Metrics
+# ============================================================================
+
+decay_applied: Counter = Counter(
+    name="akosha_decay_applied_total",
+    documentation=(
+        "Relevance half-life decay factors applied to returned rows, by shared half-life category"
+    ),
+    labelnames=["category"],
+    registry=get_metrics_registry(),
+)
+
+
+def record_decay_applied(category: str, count: int = 1) -> None:
+    """Record ``count`` relevance-decay applications for ``category``.
+
+    Prometheus rendering of the Phase 3 ``akosha.decay.applied{category}``
+    counter. The plan's rollback signal compares this against the query
+    count: a divergence means a retrieval path skipped the factor.
+    """
+    decay_applied.labels(category=category).inc(count)
+
+
 @contextmanager
 def observe_search_latency(
     query_type: Literal["semantic", "keyword", "hybrid", "graph"],

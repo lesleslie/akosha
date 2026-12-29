@@ -2653,6 +2653,15 @@ def create_app(mode: Any | None = None) -> FastMCP:
                     rerank_config,
                 )
 
+                # Relevance half-life decay policy (Phase 3, REQ-FLEETMEM-003):
+                # report the active shared policy table version. Informational
+                # only — ranking never gates /health.
+                from akosha.processing.relevance_decay import (
+                    build_recall_decay_health,
+                )
+
+                checks["recall_decay"] = build_recall_decay_health()
+
                 # Cold storage: optional; ``None`` means the mode disabled it.
                 checks["cold_storage"] = (
                     {"ok": True}
