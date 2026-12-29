@@ -63,9 +63,8 @@ def _default_embedding_settings() -> EmbeddingSettings:
     ``ONEIRIC__EMBEDDINGS__*`` wins when present. When no prefixed OpenAI or
     Voyage key is set, the fleet's conventional ``OPENAI_API_KEY`` and
     ``VOYAGE_API_KEY`` (environment or ``~/.config/secrets.env``) enable their
-    legs. With a Voyage key present and no explicit ``backend`` configured,
-    the Voyage leg is selected so Akosha's vectors stay in the Voyage space
-    instead of probing OpenAI first.
+    legs. ``backend`` stays unset so the chain keeps its configured order:
+    ``text-embedding-3-large`` (OpenAI) first, then Voyage, then llama.cpp.
     """
     settings = EmbeddingSettings.from_env()
     updates: dict[str, str] = {}
@@ -77,8 +76,6 @@ def _default_embedding_settings() -> EmbeddingSettings:
         voyage_key = _resolve_embedding_secret("VOYAGE_API_KEY")
         if voyage_key:
             updates["voyage_api_key"] = voyage_key
-            if settings.backend is None:
-                updates["backend"] = "voyage"
     if updates:
         settings = settings.model_copy(update=updates)
     return settings

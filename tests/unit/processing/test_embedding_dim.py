@@ -100,11 +100,11 @@ class TestResolveEmbeddingDimUninitialized:
 
         assert resolve_embedding_dim(service) == FLEET_EMBEDDING_DIM == 1024
 
-    def test_uninitialized_service_named_minimax_uses_fleet_width_not_table(self) -> None:
+    def test_uninitialized_service_named_llama_cpp_uses_fleet_width_not_table(self) -> None:
         service = SimpleNamespace(
             _backend_dim=None,
             dimension=lambda: None,
-            backend_name=lambda: "minimax",
+            backend_name=lambda: "llama_cpp",
         )
 
         assert resolve_embedding_dim(service) == FLEET_EMBEDDING_DIM == 1024
@@ -134,7 +134,7 @@ class TestResolveEmbeddingDimExceptionPaths:
     def test_dimension_method_raises_and_no_attribute_uses_fleet_width(self) -> None:
         service = SimpleNamespace(
             dimension=lambda: (_ for _ in ()).throw(ConnectionError("nope")),
-            backend_name=lambda: "minimax",
+            backend_name=lambda: "llama_cpp",
         )
 
         assert resolve_embedding_dim(service) == FLEET_EMBEDDING_DIM == 1024

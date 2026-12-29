@@ -64,7 +64,7 @@ class TestEmbeddingSettingsWiring:
 
         assert service._settings.openai_api_key == "sk-store"
 
-    def test_default_settings_use_voyage_key_and_select_voyage_backend(
+    def test_default_settings_use_voyage_key_without_forcing_backend(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("VOYAGE_API_KEY", "pa-test-env")
@@ -78,7 +78,12 @@ class TestEmbeddingSettingsWiring:
         service = EmbeddingService()
 
         assert service._settings.voyage_api_key == "pa-test-env"
-        assert service._settings.backend == "voyage"
+        assert service._settings.backend is None
+        assert [name for name, _ in service._probe_order()] == [
+            "openai_direct",
+            "voyage",
+            "llama_cpp",
+        ]
 
     def test_explicit_oneiric_backend_wins_over_voyage_key(
         self, monkeypatch: pytest.MonkeyPatch
