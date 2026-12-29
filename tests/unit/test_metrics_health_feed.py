@@ -325,6 +325,16 @@ async def test_metrics_feed_is_included_in_aggregate_data_feeds_ok(
         "_metrics_feed_state",
         AsyncMock(return_value=healthy_state),
     )
+    monkeypatch.setattr(
+        server_mod,
+        "_tool_annotations_feed_state",
+        AsyncMock(
+            return_value=(
+                healthy_state,
+                {"annotated_count": 1, "total_count": 1, "missing_count": 0},
+            )
+        ),
+    )
 
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setattr(

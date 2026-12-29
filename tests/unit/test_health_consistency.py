@@ -16,14 +16,28 @@ field. When the configured state is degraded, both must say
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from mcp_common.health.feed import is_healthy
 from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
 from akosha.cli import app as cli_app
-from akosha.mcp.server import create_app, set_health_probe
+from akosha.mcp.server import (
+    _tool_annotations_feed_state,
+    create_app,
+    set_health_probe,
+)
+
+# The lifespan fixtures are IMPORTED rather than redeclared: they are the
+# ones ``tests/unit/test_mcp_server_lifespan.py`` uses, and pytest resolves
+# an imported fixture like any other.
+from tests.unit.test_mcp_server_lifespan import (  # noqa: F401
+    fastmcp_factory,
+    patched_lifespan,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -237,8 +251,7 @@ async def test_mcp_get_health_body_matches_http_route_when_all_ok(
     http_body = http_response.json()
     for field in ("status", "service", "version", "launcher", "checks"):
         assert mcp_body[field] == http_body[field], (
-            f"MCP/HTTP drift on {field!r}: MCP={mcp_body[field]!r} "
-            f"HTTP={http_body[field]!r}"
+            f"MCP/HTTP drift on {field!r}: MCP={mcp_body[field]!r} HTTP={http_body[field]!r}"
         )
     assert "http_status" in mcp_body  # canonical wire snapshot
     assert mcp_body["http_status"] == http_response.status_code
@@ -310,3 +323,216 @@ async def test_mcp_get_health_includes_uptime_seconds(mcp_app: Any) -> None:
         f"uptime_seconds={body['uptime_seconds']!r} implausibly large "
         f"for a process spawned during a unit test"
     )
+
+
+# ---------------------------------------------------------------------------
+# Tool annotations feed (mcp-common 0.41.0, REQ-FLEETMEM-004)
+# ---------------------------------------------------------------------------
+# Every served tool should carry the four MCP ToolAnnotations hints. The
+# ``tool_annotations`` entry reports annotated_count / total_count plus the
+# four canonical feed fields, and a missing hint degrades the entry.
+
+_ANNOTATION_HINTS: dict[str, bool] = {
+    "read_only_hint": True,
+    "destructive_hint": False,
+    "idempotent_hint": True,
+    "open_world_hint": False,
+}
+
+
+def _served_tool(name: str, *, annotated: bool) -> Any:
+    """A tool object as ``tools/list`` carries it, annotated or bare."""
+    annotations = SimpleNamespace(**_ANNOTATION_HINTS) if annotated else None
+    return SimpleNamespace(name=name, annotations=annotations)
+
+
+def _server_listing(*tools: Any) -> Any:
+    """A server object whose ``list_tools()`` returns ``tools``."""
+
+    async def _list_tools(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return list(tools)
+
+    return SimpleNamespace(list_tools=_list_tools)
+
+
+@pytest.mark.asyncio
+async def test_tool_annotations_feed_healthy_when_every_tool_annotated() -> None:
+    """All served tools annotated → healthy feed with full coverage."""
+    server = _server_listing(
+        _served_tool("akosha_list_agents", annotated=True),
+        _served_tool("akosha_get_health", annotated=True),
+    )
+
+    state, counts = await _tool_annotations_feed_state(server)
+
+    healthy, status, _codes = is_healthy(state)
+    assert healthy is True
+    assert status.value == "healthy"
+    assert counts["annotated_count"] == counts["total_count"] == 2
+    assert counts["missing_count"] == 0
+    assert state.entities_count == 2
+    assert state.errors_total == 0
+
+
+@pytest.mark.asyncio
+async def test_tool_annotations_feed_degrades_when_a_tool_is_unannotated() -> None:
+    """One unannotated tool → degraded feed with a non-zero missing count."""
+    server = _server_listing(
+        _served_tool("akosha_list_agents", annotated=True),
+        _served_tool("akosha_unannotated", annotated=False),
+    )
+
+    state, counts = await _tool_annotations_feed_state(server)
+
+    healthy, status, _codes = is_healthy(state)
+    assert healthy is False
+    assert status.value == "degraded"
+    assert counts["missing_count"] == 1
+    assert counts["annotated_count"] == 1
+    assert counts["total_count"] == 2
+    assert state.errors_total == 1
+    assert state.last_error_at is not None
+
+
+@pytest.mark.asyncio
+async def test_tool_annotations_feed_degrades_when_listing_fails() -> None:
+    """A listing failure records degraded instead of breaking /health."""
+
+    async def _failing_list_tools(*_args: Any, **_kwargs: Any) -> list[Any]:
+        msg = "tools/list unavailable"
+        raise RuntimeError(msg)
+
+    server = SimpleNamespace(list_tools=_failing_list_tools)
+
+    state, counts = await _tool_annotations_feed_state(server)
+
+    healthy, status, _codes = is_healthy(state)
+    assert healthy is False
+    assert status.value == "degraded"
+    assert state.errors_total == 1
+    assert state.last_error_at is not None
+    assert counts == {"annotated_count": 0, "total_count": 0, "missing_count": 0}
+
+
+@pytest.mark.asyncio
+async def test_tool_annotations_counter_records_missing_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing hints increment ``mcp_common.tool.annotation_missing``."""
+    from prometheus_client import CollectorRegistry
+
+    registry = CollectorRegistry()
+    monkeypatch.setattr(
+        "akosha.observability.prometheus_metrics.get_metrics_registry",
+        lambda: registry,
+    )
+    server = _server_listing(
+        _served_tool("akosha_list_agents", annotated=True),
+        _served_tool("akosha_unannotated", annotated=False),
+    )
+
+    await _tool_annotations_feed_state(server)
+
+    assert (
+        registry.get_sample_value("mcp_common_tool_annotation_missing_total", {"repo": "akosha"})
+        == 1.0
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_annotations_feed_reports_served_app_tools_annotated(
+    mcp_app: Any,
+) -> None:
+    """The real FastMCP app's tools/list is fully annotated by the transform."""
+    state, counts = await _tool_annotations_feed_state(mcp_app)
+
+    healthy, status, _codes = is_healthy(state)
+    assert counts["total_count"] > 0
+    assert counts["annotated_count"] == counts["total_count"]
+    assert counts["missing_count"] == 0
+    assert healthy is True
+    assert status.value == "healthy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fastmcp_factory", "patched_lifespan")
+async def test_tool_annotations_feed_appears_on_http_and_mcp_get_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unannotated tool degrades both health surfaces identically."""
+    import json
+
+    from prometheus_client import CollectorRegistry
+
+    registry = CollectorRegistry()
+    monkeypatch.setattr(
+        "akosha.observability.prometheus_metrics.get_metrics_registry",
+        lambda: registry,
+    )
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(
+        "akosha.observability.prometheus_metrics.generate_metrics", lambda: "metrics"
+    )
+
+    async def _list_one_unannotated(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return [_served_tool("akosha_unannotated", annotated=False)]
+
+    app = create_app()
+    app.list_tools = _list_one_unannotated
+    async with app._mcp_server.lifespan(app):
+        response = await app.routes["/health"]["handler"](None)
+        http_body = json.loads(response.body)
+        mcp_body = await app.registered_tools["get_health"]()
+
+    http_check = http_body["checks"]["tool_annotations"]
+    mcp_check = mcp_body["checks"]["tool_annotations"]
+    assert http_check["status"] == "degraded"
+    assert http_check["healthy"] is False
+    assert http_check["ok"] is False
+    assert http_check["missing_count"] > 0
+    assert http_check["reason_codes"]
+    assert http_check["source"]
+    # Drop the point-in-time snapshot fields so the two calls can be compared.
+    volatile = {"last_updated_timestamp"}
+    assert {k: v for k, v in mcp_check.items() if k not in volatile} == {
+        k: v for k, v in http_check.items() if k not in volatile
+    }
+    assert mcp_body["http_status"] == response.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fastmcp_factory", "patched_lifespan")
+async def test_tool_annotations_probe_failure_degrades_check_not_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A raising tools/list yields a degraded entry, not a 500 on /health."""
+    import json
+
+    from prometheus_client import CollectorRegistry
+
+    registry = CollectorRegistry()
+    monkeypatch.setattr(
+        "akosha.observability.prometheus_metrics.get_metrics_registry",
+        lambda: registry,
+    )
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(
+        "akosha.observability.prometheus_metrics.generate_metrics", lambda: "metrics"
+    )
+
+    async def _failing_list_tools(*_args: Any, **_kwargs: Any) -> list[Any]:
+        msg = "tools/list unavailable"
+        raise RuntimeError(msg)
+
+    app = create_app()
+    app.list_tools = _failing_list_tools
+    async with app._mcp_server.lifespan(app):
+        response = await app.routes["/health"]["handler"](None)
+        body = json.loads(response.body)
+
+    check = body["checks"]["tool_annotations"]
+    assert check["status"] == "degraded"
+    assert check["errors_total"] == 1
+    assert check["missing_count"] == 0
+    assert body["status"] in {"degraded", "failed"}
+    assert response.status_code == 503

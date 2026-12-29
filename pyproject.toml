@@ -60,7 +60,10 @@ dependencies = [
     # `tool_result_payload` / loopback-guard / per-call-timeout behaviour of
     # `CommonMCPClient`, which `akosha/mcp/oneiric_runtime.py` needs for the
     # authenticated Oneiric runtime push.
-    "mcp-common>=0.40.0",
+    # 0.41.0 ships the tool-annotations health feed
+    # (`mcp_common.health.tool_annotations`), consumed by the `tool_annotations`
+    # entry in `akosha.mcp.server`'s `/health` probe (REQ-FLEETMEM-004).
+    "mcp-common>=0.41.0",
 ]
 
 [project.scripts]

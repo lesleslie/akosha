@@ -75,6 +75,7 @@ AGGREGATED_DATA_FEED_NAMES: Final[tuple[str, ...]] = (
     "aging_feed",
     "skills_signer",
     "metrics_feed",
+    "tool_annotations",
 )
 
 #: Prefix of the actionable ``RuntimeError`` raised by ``WarmStore.initialize()``
@@ -1062,6 +1063,64 @@ def _skills_signer_feed_state(signer_feed_state: Any) -> HealthFeedState:
         last_error_at=None,
         ingester_running=False,
     )
+
+
+#: Producer behind the ``tool_annotations`` feed: mcp-common measures the
+#: server's served ``tools/list`` and the entry reports its coverage.
+_TOOL_ANNOTATIONS_SOURCE: Final[str] = (
+    "mcp_common.health.tool_annotations.measure_tool_annotations(server.list_tools())"
+)
+
+
+async def _tool_annotations_feed_state(
+    server: Any,
+) -> tuple[HealthFeedState, dict[str, int]]:
+    """Build the ``tool_annotations`` snapshot from the served tools/list.
+
+    Phase 4 observability (REQ-FLEETMEM-004): every served tool should carry
+    the four ``ToolAnnotations`` hints. The measurement runs through
+    mcp-common's helper against the FastMCP server, so its
+    ``ToolAnnotationsTransform`` has already applied, and the
+    ``mcp_common.tool.annotation_missing`` counter lands on the private
+    metrics registry the ``/metrics`` route scrapes.
+
+    Returns the feed snapshot plus the annotated/total/missing counts the
+    wire entry reports. A listing failure records a degraded snapshot
+    instead of raising — a broken measurement must not break ``/health``.
+    """
+    from mcp_common.health.feed import HealthFeedState
+    from mcp_common.health.tool_annotations import (
+        measure_tool_annotations,
+        record_annotation_missing,
+        tool_annotations_feed_state,
+    )
+
+    try:
+        coverage = await measure_tool_annotations(server)
+    except Exception as exc:  # noqa: BLE001, RUF100 - health_probe: tool-listing failure is recorded on the health feed
+        read_error_at = _record_feed_read_error("tool_annotations", exc)
+        return (
+            HealthFeedState(
+                entities_count=0,
+                last_updated_timestamp=None,
+                cycles_total=1,
+                errors_total=1,
+                last_error_at=read_error_at,
+                ingester_running=True,
+            ),
+            {"annotated_count": 0, "total_count": 0, "missing_count": 0},
+        )
+
+    state = tool_annotations_feed_state(coverage)
+    with suppress(ImportError):
+        from akosha.observability.prometheus_metrics import get_metrics_registry
+
+        record_annotation_missing(get_metrics_registry(), repo="akosha", count=coverage.missing)
+    return state, {
+        "annotated_count": coverage.annotated,
+        "total_count": coverage.total,
+        "missing_count": coverage.missing,
+    }
 
 
 def _aging_feed_state(mcp_tool_call_entities_count: int) -> tuple[HealthFeedState, bool]:
@@ -2378,6 +2437,13 @@ def create_app(mode: Any | None = None) -> FastMCP:
 
                 aging_state, aging_running = _aging_feed_state(mcp_tool_call_entities_count)
 
+                # Phase 4 observability (REQ-FLEETMEM-004): annotation coverage
+                # of the served tools/list. A missing hint degrades the feed.
+                (
+                    tool_annotations_state,
+                    tool_annotations_counts,
+                ) = await _tool_annotations_feed_state(server)
+
                 # Aggregate via mcp-common's canonical aggregator. The
                 # halflife is operator-tunable via HEALTH_FEED_HALFLIFE_SECONDS;
                 # the Phase 4 spec default is 300s.
@@ -2395,6 +2461,7 @@ def create_app(mode: Any | None = None) -> FastMCP:
                         "aging_feed": aging_state,
                         "skills_signer": skills_signer_state,
                         "metrics_feed": metrics_state,
+                        "tool_annotations": tool_annotations_state,
                     },
                     halflife_seconds=halflife_seconds,
                 )
@@ -2608,6 +2675,13 @@ def create_app(mode: Any | None = None) -> FastMCP:
                     getattr(metrics_receiver, "metrics_batches_total", 0)
                 )
                 checks["metrics_feed"] = ms_dict
+
+                # Phase 4 observability (REQ-FLEETMEM-004): annotated-count /
+                # total-count alongside the four canonical feed fields.
+                ta_dict = _feed_dict("tool_annotations", tool_annotations_state)
+                ta_dict["source"] = _TOOL_ANNOTATIONS_SOURCE
+                ta_dict.update(tool_annotations_counts)
+                checks["tool_annotations"] = ta_dict
 
                 # ----------------------------------------------------------
                 # Infrastructure checks (not data feeds — kept inline).
