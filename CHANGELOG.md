@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.0] - 2027-01-01
+
+### Changed
+
+- Feat/akosha-annotations-health-2026-12-29 -> main
+- Feat/akosha-dry-run-2026-12-28 -> main
+- Feat/akosha-harness-lineage-2026-12-28 -> main
+- Feat/pa-phase-l-2026-12-29 -> main
+- Feat/rank11-splitrail-2026-12-29 -> main
+
+### Internal
+
+- Raise structlog floor and collapse duplicate configure_logging call
+
 ## [0.31.1] - 2026-12-28
 
 ### Changed

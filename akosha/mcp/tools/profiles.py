@@ -23,8 +23,6 @@ from mcp_common.tools import ToolProfile
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mcp_common.fastmcp import FastMCP
-
 
 MINIMAL_REGISTRATIONS: list[str] = [
     "register_health_tools_akosha",
@@ -153,7 +151,11 @@ def get_active_profile(env_var: str = "AKOSHA_TOOL_PROFILE") -> ToolProfile:
 
 # Lazy import to avoid pulling group_registers at module load — the per-group
 # wrappers themselves lazy-import their inner modules.
-def _build_registration_map() -> dict[str, Callable[[FastMCP], Awaitable[None] | None]]:
+# The callable parameters are variadic because ``mcp_common.tools.dispatch``
+# types the server as the upstream ``fastmcp.FastMCP`` while the group
+# registrars annotate the ``mcp_common.fastmcp.FastMCP`` subclass; the
+# ellipsis keeps both assignable to the dispatch helper's ``RegisterFn``.
+def _build_registration_map() -> dict[str, Callable[..., Awaitable[None] | None]]:
     """Build the {group_key: register_fn(app)} map.
 
     Local import keeps ``akosha.mcp.tools.profiles`` importable without the
@@ -193,7 +195,7 @@ def _build_registration_map() -> dict[str, Callable[[FastMCP], Awaitable[None] |
     }
 
 
-REGISTRATION_MAP: dict[str, Callable[[FastMCP], Awaitable[None] | None]] = _build_registration_map()
+REGISTRATION_MAP: dict[str, Callable[..., Awaitable[None] | None]] = _build_registration_map()
 
 # Always-on groups: registered at every profile level in addition to the
 # per-profile list. Per plan §11 B-6, the Phase 3 ``register_agents_tools``

@@ -48,6 +48,7 @@ import time
 import zlib
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from google.protobuf import json_format
@@ -615,15 +616,13 @@ class OTLPReceiver:
         cap = MAX_HTTP_BODY_BYTES if max_bytes is None else max_bytes
         declared = request.headers.get("content-length")
         if declared is not None:
-            try:
+            with suppress(ValueError):
                 if int(declared) > cap:
                     logger.warning(
                         "akosha.otlp_receiver.http_body_too_large declared_bytes=%s",
                         declared,
                     )
                     return None
-            except ValueError:
-                pass
         chunks: list[bytes] = []
         total = 0
         async for chunk in request.stream():
@@ -1879,7 +1878,7 @@ def _normalize_row_columns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     first_keys = rows[0].keys()
     if all(row.keys() == first_keys for row in rows[1:]):
         return rows
-    columns = sorted({column for row in rows for column in row})
+    columns = sorted(set(chain.from_iterable(rows)))
     return [{column: row.get(column) for column in columns} for row in rows]
 
 
