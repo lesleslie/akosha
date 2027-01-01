@@ -294,15 +294,9 @@ def shell(
     # Initialize application with mode
     akosha_app = AkoshaApplication(mode=mode)
 
-    # Configure structured logging via Oneiric (Console / string tracebacks)
-    from oneiric.core.logging import LoggingConfig, configure_logging
-
-    configure_logging(
-        LoggingConfig(
-            level="DEBUG" if verbose else "INFO",
-            emit_json=False,
-        )
-    )
+    # Configure structured logging via Oneiric (Console / string tracebacks).
+    # ``_configure_logging`` is the CLI's single configure call site.
+    _configure_logging(verbose)
 
     logger.info("Starting Akosha admin shell...")
 
